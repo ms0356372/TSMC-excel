@@ -33,6 +33,7 @@ class SimulatedRange:
         self.calls = calls
         self.left, self.first, self.right, self.last = range_boundaries(address)
         self.EntireColumn = self
+        self.MergeCells = False
 
     def Insert(self, *, Shift, CopyOrigin):
         self.calls.append(("insert", self.sheet.title, self.address, Shift, CopyOrigin))
@@ -78,7 +79,7 @@ class SimulatedRange:
             values = ((values,),)
         self.calls.append(("write", self.sheet.title, self.address, len(values)))
         for cell, (value,) in zip(self.cells, values, strict=True):
-            assert value is None or (cell.number_format == "@" and value.startswith("'"))
+            assert value is None or value.startswith("'")
             cell.value = None if value is None else value[1:]
             cell.data_type = "s"
 

@@ -6,6 +6,7 @@ import tempfile
 import time
 import tkinter as tk
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from openpyxl import Workbook, load_workbook
 from config_manager import DEFAULT_SETTINGS
 from conversion_tasks import DONE, STALE
 from gui import MainWindow
+from excel_com import REPLACE_SOURCE
 from test_excel_com_support import simulated_excel
 
 
@@ -359,6 +361,34 @@ class DesktopWorkflow(unittest.TestCase):
         self.assertEqual(preview.tree.item("0", "values")[1], "一般;噪音; ;MHQ ")
         values.copy(all_rows=True)
         self.assertEqual(clipboard_rows()[-1][1], " ;MHQ ")
+
+    def test_replace_mode_is_displayed_and_formula_warning_can_cancel_output(self):
+        source = self.folder / "公式.xlsx"
+        destination = self.folder / "結果.xlsx"
+        with closing(Workbook()) as book:
+            book.active["A1"], book.active["A2"], book.active["C2"] = ("原標題", "99", "=LEN(A2)")
+            book.save(source)
+        self.import_by_browse(source)
+        self.window.editor["start_cell"].set("A2")
+        self.window.editor["write_mode"].set(REPLACE_SOURCE)
+        self.window._write_mode_selected()
+        self.assertFalse(self.window.editor["create_header"].get())
+        with patch("gui.simpledialog.askstring", return_value="取代"):
+            self.window.add_task()
+        task = self.window.selected_task()
+        self.assertIn("取代原本欄位", self.window.task_tree.item("0", "values"))
+        self.window.run_tasks([task])
+        self.wait_until(lambda: not self.window.busy)
+        self.window.preview_task()
+        self.wait_until(lambda: not self.window.busy)
+        self.assertIn("取代原本欄位", self.window.previews[task].summary.get())
+        with patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
+                patch("gui.messagebox.askyesno", return_value=False) as confirm, simulated_excel() as calls:
+            self.window.export()
+            self.wait_until(lambda: not self.window.busy)
+            self.assertIn("C2", confirm.call_args.args[1])
+            self.assertFalse(calls)
+        self.assertFalse(destination.exists())
 
     def test_export_inserts_next_to_source_without_position_confirmation(self):
         source = self.folder / "含公式.xlsx"
