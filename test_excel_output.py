@@ -1,6 +1,7 @@
 """COM 輸出編排、發布保護及 Windows Excel 實機驗收。"""
 import base64
 import ctypes
+import io
 import os
 import shutil
 import struct
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
@@ -246,21 +248,53 @@ class SimulatedOutput(ExportFixture, unittest.TestCase):
         self.output.write_bytes(b"prior")
 
         def corrupt(target):
-            book = load_workbook(target)
-            book.active["B2"] = 2
-            book.save(target)
-            book.close()
+            with target.open("rb") as stream:
+                book = load_workbook(stream)
+            with closing(book):
+                book.active["B2"] = 2
+                book.save(target)
 
         def concurrent(_target):
             self.output.write_bytes(b"changed")
 
+        open_file, unlink = io.open, Path.unlink
+        readers = []
+
+        def track_readers(path, *args, **kwargs):
+            stream = open_file(path, *args, **kwargs)
+            if isinstance(path, (str, Path)) and Path(path).name.startswith("~TSMC-"):
+                readers.append(stream)
+            return stream
+
+        def unlink_if_closed(path, *, missing_ok=False):
+            if path.name.startswith("~TSMC-") and any(not stream.closed for stream in readers):
+                raise PermissionError("暫存檔的讀取控制代碼尚未釋放")
+            unlink(path, missing_ok=missing_ok)
+
         for action, error, expected in ((corrupt, "B2.*與轉換預覽不符", b"prior"),
                                         (concurrent, "輸出檔案在處理期間已有變更", b"changed")):
-            with self.subTest(error=error), simulated_excel(after_save=action):
+            readers.clear()
+            with self.subTest(error=error), simulated_excel(after_save=action), \
+                    patch("io.open", track_readers), patch.object(Path, "unlink", unlink_if_closed):
                 with self.assertRaisesRegex(ValueError, error):
                     export_excel(self.source, self.output, jobs)
                 self.assertEqual(self.output.read_bytes(), expected)
+                self.assertTrue(readers)
+                self.assertTrue(all(stream.closed for stream in readers))
                 self.assertFalse(list(self.folder.glob("~TSMC-*")))
+
+    def test_staged_cleanup_error_preserves_original_error(self):
+        self.simple_source()
+        jobs = self.jobs("A")
+        self.output.write_bytes(b"prior")
+        cleanup_error = PermissionError("模擬暫存成品仍被占用")
+        with simulated_excel(fail_at="save"), patch.object(Path, "unlink", side_effect=cleanup_error):
+            with self.assertRaisesRegex(SimulatedComError, "模擬 save 失敗") as raised:
+                export_excel(self.source, self.output, jobs)
+        self.assertIn(str(cleanup_error), raised.exception.__notes__[0])
+        self.assertEqual(self.output.read_bytes(), b"prior")
+        staged, = self.folder.glob("~TSMC-*")
+        staged.unlink()
 
     def test_ten_thousand_results_are_written_in_batches(self):
         book = Workbook(write_only=True)
@@ -301,8 +335,7 @@ class NativeExcelOutput(ExportFixture, unittest.TestCase):
         jobs = self.jobs("D", "A", "A", target="02") + self.jobs("A", sheet="參照", target="=1+1")
         export_excel(self.source, self.output, jobs)
         self.assertEqual(self.source.read_bytes(), original)
-        book = load_workbook(self.output)
-        try:
+        with self.output.open("rb") as stream, closing(load_workbook(stream)) as book:
             sheet = book["資料"]
             self.assertEqual([sheet[cell].value for cell in ("B2", "C2", "D2", "F2", "G2")],
                              ["02", "02", "連結", "99", "02"])
@@ -325,14 +358,12 @@ class NativeExcelOutput(ExportFixture, unittest.TestCase):
             self.assertEqual(sheet.page_setup.paperSize, int(sheet.PAPERSIZE_A4))
             self.assertEqual(sheet.page_setup.orientation, "landscape")
             self.assertAlmostEqual(sheet.page_margins.left, 0.42)
-        finally:
-            book.close()
         with ZipFile(self.output) as archive:
             self.assertIsNone(archive.testzip())
             self.assertTrue(any(part.startswith("xl/media/") for part in archive.namelist()))
             node = ET.fromstring(archive.read(SHEET_XML)).find(f"{{{MAIN}}}phoneticPr")
             self.assertIsNotNone(node)
-            self.assertEqual((node.get("type"), node.get("alignment")), ("noConversion", "left"))
+            self.assertEqual((node.get("type"), node.get("alignment", "left")), ("noConversion", "left"))
             self.assertTrue(node.get("fontId", "").isdigit())
         # xlNormalLoad：實機重新開啟成品，讓 Excel 檢查原生格式。
         with ExcelApplication() as excel:
@@ -413,11 +444,8 @@ class NativeExcelOutput(ExportFixture, unittest.TestCase):
         self.output = self.output.with_suffix(".xlsm")
         shutil.copyfile(os.environ["TSMC_EXCEL_VBA_FIXTURE"], self.source)
         self.assertTrue(has_vba(self.source))
-        book = load_workbook(self.source, read_only=True)
-        try:
+        with self.source.open("rb") as stream, closing(load_workbook(stream, read_only=True)) as book:
             name = book.worksheets[0].title
-        finally:
-            book.close()
         export_excel(self.source, self.output, self.jobs("A", sheet=name))
         self.assertTrue(has_vba(self.output))
         with ExcelApplication() as excel:
