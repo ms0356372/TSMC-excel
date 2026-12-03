@@ -1,10 +1,11 @@
-"""以合成 OOXML 活頁簿驗證可保留的元件、相依關係及替代輸出。"""
+"""以合成 OOXML 活頁簿驗證元件保留、相依關係及欄位位移。"""
 import base64
 import posixpath
 import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -15,9 +16,13 @@ from openpyxl.formatting.rule import FormulaRule
 from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
 from openpyxl.styles import Font
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.worksheet.table import Table
 
-from excel_output import CHART, DRAWING, EXCEL_VML, MAIN, OFFICE, PACKAGE, PRINTER_TYPE, UnsafeWorkbook
+from excel_output import (
+    CHART, DRAWING, EXCEL_VML, MAIN, OFFICE, PACKAGE, PRINTER_TYPE, VBA_RELATION, VML,
+    UnsafeWorkbook, WorkbookPackage,
+)
 from excel_processor import export_excel, scan_excel
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgSLgAAAGUATE+xdLsAAAAAElFTkSuQmCC")
@@ -73,8 +78,8 @@ class OoxmlOutput(unittest.TestCase):
             self.assertEqual(set(original.namelist()), set(output.namelist()))
             for name in set(original.namelist()) - set(changed):
                 self.assertEqual(original.read(name), output.read(name), name)
-            root = ET.fromstring(output.read(SHEET_RELS))
-            for rel in root:
+            relationships = ET.fromstring(output.read(SHEET_RELS)) if SHEET_RELS in output.namelist() else ()
+            for rel in relationships:
                 if rel.get("TargetMode") == "External":
                     continue
                 target = rel.get("Target")
@@ -131,6 +136,9 @@ class OoxmlOutput(unittest.TestCase):
 
     def complex_fixture(self):
         book, sheet = self.new_book()
+        sheet["B2"].hyperlink = "https://example.org/資料"
+        sheet["B2"].comment = Comment("傳統註解", "作者")
+        sheet.column_dimensions["B"].width = 31
         sheet["D1"], sheet["E1"], sheet["E2"] = "代碼", "數量", 3
         sheet.add_table(Table(displayName="Table1", ref="D1:E2"))
         sheet["F2"] = "=SUM(E2:E3)+T2"
@@ -145,7 +153,20 @@ class OoxmlOutput(unittest.TestCase):
         validation = DataValidation(type="list", formula1="$A$2:$A$4")
         validation.add("E4:E6")
         sheet.add_data_validation(validation)
+        sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+        sheet.page_setup.orientation = "landscape"
+        sheet.page_setup.id = "rId8"
+        sheet.page_margins.left = 0.42
         book.create_sheet("另一頁")["A1"] = "='資料工作表'!$D$2"
+        unrelated = book.create_sheet("無關資料")
+        unrelated["A1"] = 2
+        unrelated["B3"] = ArrayFormula(ref="B3:B4", text="=A1:A2")
+        unrelated["C3"] = '=INDIRECT("A1")'
+        unrelated["D3"] = "=SUM(B3#)"
+        unrelated["E3"].comment = Comment("不需改寫", "作者")
+        unrelated.protection.sheet = True
+        extra_task = book.create_sheet("另項任務")
+        extra_task["B2"], extra_task["C2"] = "02", "原始C欄"
         chart = BarChart()
         chart.add_data(Reference(sheet, min_col=5, min_row=1, max_row=2), titles_from_data=True)
         chart.anchor = TwoCellAnchor(_from=AnchorMarker(col=8, row=4), to=AnchorMarker(col=15, row=12))
@@ -184,18 +205,52 @@ class OoxmlOutput(unittest.TestCase):
         self.amend({"[Content_Types].xml": add_png_type, DRAWING_PART: add_png_drawing,
                     DRAWING_RELS: add_png_relationship, IMAGE_PART: lambda _: PNG})
 
+        def phonetic_properties(data):
+            root = ET.fromstring(data)
+            phonetic = ET.Element(f"{{{MAIN}}}phoneticPr", fontId="1", type="noConversion", alignment="left")
+            conditional = root.find(f"{{{MAIN}}}conditionalFormatting")
+            root.insert(list(root).index(conditional), phonetic)
+            return ET.tostring(root)
+
+        self.amend({"xl/worksheets/sheet1.xml": phonetic_properties})
+        return self.add_printer_parts()
+
     def test_insertion_preserves_and_updates_worksheet_dependencies(self):
-        self.complex_fixture()
+        for suffix in (".xlsx", ".xlsm"):
+            with self.subTest(suffix=suffix):
+                self.source = self.folder / ("混合元件" + suffix)
+                self.output = self.folder / ("結果" + suffix)
+                self.assert_complex_export(suffix)
+
+    def assert_complex_export(self, suffix):
+        printer, driver = self.complex_fixture()
+        vba = b"synthetic VBA project; test only byte preservation"
+        if suffix == ".xlsm":
+            self.add_vba(vba)
         original = self.source.read_bytes()
-        export_excel(self.source, self.output, self.jobs("D", "A"))
+        export_excel(self.source, self.output, self.jobs("D", "A") + self.jobs("B", sheet_name="另項任務"))
         self.assertEqual(self.source.read_bytes(), original)
-        self.preserved_parts({"xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml", "xl/workbook.xml",
-                              "xl/tables/table1.xml", DRAWING_PART, "xl/charts/chart1.xml"})
+        self.preserved_parts({
+            "xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml", "xl/worksheets/sheet4.xml",
+            "xl/workbook.xml", "xl/tables/table1.xml", DRAWING_PART, "xl/charts/chart1.xml",
+            "xl/comments/comment1.xml", "xl/drawings/commentsDrawing1.vml",
+        })
         result = load_workbook(self.output)
         try:
             sheet = result["資料工作表"]
             self.assertEqual(sheet["B2"].value, "一般")
             self.assertEqual(sheet["F2"].value, "噪音")
+            self.assertEqual(sheet["C2"].hyperlink.target, "https://example.org/資料")
+            self.assertEqual(sheet["C2"].comment.text, "傳統註解")
+            self.assertTrue(sheet["C2"].font.bold)
+            self.assertEqual(sheet.column_dimensions["C"].width, 31)
+            self.assertEqual(sheet.page_setup.paperSize, 9)
+            self.assertEqual(sheet.page_setup.orientation, "landscape")
+            self.assertEqual(sheet.page_margins.left, 0.42)
+            self.assertEqual(result["另項任務"]["C2"].value, "噪音")
+            self.assertEqual(result["另項任務"]["D2"].value, "原始C欄")
+            self.assertTrue(result["無關資料"].protection.sheet)
+            self.assertEqual(result["無關資料"]["B3"].value.ref, "B3:B4")
             self.assertEqual(sheet["H2"].value, "=SUM(G2:G3)+V2")
             self.assertEqual(str(sheet.merged_cells), "I2:J2")
             self.assertEqual(sheet.auto_filter.ref, "A1:D3")
@@ -216,6 +271,12 @@ class OoxmlOutput(unittest.TestCase):
         finally:
             result.close()
         with ZipFile(self.output) as archive:
+            self.assertEqual(archive.read(printer), driver)
+            raw_sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+            self.assertEqual(raw_sheet.find(f"{{{MAIN}}}phoneticPr").attrib,
+                             {"fontId": "1", "type": "noConversion", "alignment": "left"})
+            if suffix == ".xlsm":
+                self.assertEqual(archive.read("xl/vbaProject.bin"), vba)
             root = ET.fromstring(archive.read(DRAWING_PART))
             anchors = root.findall(f"./{{{DRAWING}}}twoCellAnchor")
             self.assertEqual([node.findtext(f"./{{{DRAWING}}}from/{{{DRAWING}}}col") for node in anchors],
@@ -223,6 +284,23 @@ class OoxmlOutput(unittest.TestCase):
             chart = ET.fromstring(archive.read("xl/charts/chart1.xml"))
             self.assertIn("'資料工作表'!$G$2", [item.text for item in chart.iter(f"{{{CHART}}}f")])
             self.assertEqual(archive.read(IMAGE_PART), PNG)
+
+    def add_vba(self, vba):
+        def manifest(data):
+            root = ET.fromstring(data)
+            workbook = next(node for node in root if node.get("PartName") == "/xl/workbook.xml")
+            workbook.set("ContentType", "application/vnd.ms-excel.sheet.macroEnabled.main+xml")
+            ET.SubElement(root, f"{{{CONTENT_TYPES}}}Override", PartName="/xl/vbaProject.bin",
+                          ContentType="application/vnd.ms-office.vbaProject")
+            return ET.tostring(root)
+
+        def relations(data):
+            root = ET.fromstring(data)
+            ET.SubElement(root, f"{{{PACKAGE}}}Relationship", Id="rIdVba", Type=VBA_RELATION, Target="vbaProject.bin")
+            return ET.tostring(root)
+
+        self.amend({"[Content_Types].xml": manifest, "xl/_rels/workbook.xml.rels": relations,
+                    "xl/vbaProject.bin": lambda _: vba})
 
     def test_split_merge_and_unknown_relationship_fail_safely(self):
         book, sheet = self.new_book()
@@ -307,6 +385,9 @@ class OoxmlOutput(unittest.TestCase):
         sheet.oddHeader.center.text = "報表"
         book.save(self.source)
         book.close()
+        return self.add_printer_parts(damage=damage)
+
+    def add_printer_parts(self, *, damage=None):
         # DEVMODEW 固定欄位，印表機資料是原樣保留的二進位元件。
         driver = bytearray(220)
         device_name = "測試印表機".encode("utf-16le")
@@ -320,8 +401,8 @@ class OoxmlOutput(unittest.TestCase):
                           ContentType="application/octet-stream" if damage == "mime" else PRINTER_TYPE)
             return ET.tostring(root)
 
-        def relations(_):
-            root = ET.Element(f"{{{PACKAGE}}}Relationships")
+        def relations(data):
+            root = ET.fromstring(data) if data else ET.Element(f"{{{PACKAGE}}}Relationships")
             ET.SubElement(root, f"{{{PACKAGE}}}Relationship",
                           Id="rId9" if damage == "id" else "rId8",
                           Type=OFFICE + ("/vmlDrawing" if damage == "type" else "/printerSettings"),
@@ -457,3 +538,127 @@ class OoxmlOutput(unittest.TestCase):
         with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*儲存格欄號無效或重複"):
             export_excel(self.source, self.output, jobs)
         self.assertEqual(self.output.read_bytes(), b"previous")
+
+    def test_zip_write_failure_keeps_original_destination_and_cleans_up(self):
+        book, _ = self.new_book()
+        book.save(self.source)
+        book.close()
+        jobs = self.jobs("A")
+        self.output.write_bytes(b"previous")
+        source_before = self.source.read_bytes()
+        files_before = set(self.folder.iterdir())
+        with patch("excel_processor.shutil.copyfileobj", side_effect=OSError("無法寫入測試目的檔")):
+            with self.assertRaisesRegex(OSError, "無法寫入測試目的檔"):
+                export_excel(self.source, self.output, jobs)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.assertEqual(self.source.read_bytes(), source_before)
+        self.assertEqual(set(self.folder.iterdir()), files_before)
+
+    def test_vml_with_notes_preserves_control_before_insertion_and_blocks_affected_anchor(self):
+        book, sheet = self.new_book()
+        sheet["D2"].comment = Comment("需位移的原有註解", "作者")
+        book.save(self.source)
+        book.close()
+        with ZipFile(self.source) as original:
+            vml = next(name for name in original.namelist() if name.endswith(".vml"))
+
+        def add_control(data):
+            root = ET.fromstring(data)
+            shape = ET.SubElement(root, f"{{{VML}}}shape", id="control")
+            control = ET.SubElement(shape, f"{{{EXCEL_VML}}}ClientData", ObjectType="Button")
+            ET.SubElement(control, f"{{{EXCEL_VML}}}Anchor").text = "0, 0, 0, 0, 0, 20, 0, 10"
+            return ET.tostring(root)
+
+        self.amend({vml: add_control})
+        export_excel(self.source, self.output, self.jobs("A"))
+        previous = self.output.read_bytes()
+        with ZipFile(self.output) as output:
+            vml_xml = ET.fromstring(output.read(vml))
+            control = vml_xml.find(f".//{{{EXCEL_VML}}}ClientData[@ObjectType='Button']")
+            note = vml_xml.find(f".//{{{EXCEL_VML}}}ClientData[@ObjectType='Note']")
+            self.assertEqual(control.findtext(f"{{{EXCEL_VML}}}Anchor"), "0, 0, 0, 0, 0, 20, 0, 10")
+            self.assertEqual(note.findtext(f"{{{EXCEL_VML}}}Column"), "4")
+
+        def move_control(data):
+            root = ET.fromstring(data)
+            control = root.find(f".//{{{EXCEL_VML}}}ClientData[@ObjectType='Button']")
+            control.find(f"{{{EXCEL_VML}}}Anchor").text = "2, 0, 0, 0, 3, 20, 0, 10"
+            return ET.tostring(root)
+
+        self.amend({vml: move_control})
+        with self.assertRaisesRegex(UnsafeWorkbook, "VML 物件「Button」.*C:D.*錨點會受插欄影響"):
+            export_excel(self.source, self.output, self.jobs("A"))
+        self.assertEqual(self.output.read_bytes(), previous)
+
+    def test_unrecognized_extensions_are_scoped_to_actual_references(self):
+        namespace = "urn:example:worksheet-extension"
+        book, sheet = self.new_book()
+        sheet["C2"] = "保留"
+        book.create_sheet("無關資料")["B2"] = "另一份資料"
+        book.save(self.source)
+        book.close()
+
+        def add_extension(data, *, ref, sheet_name=None):
+            root = ET.fromstring(data)
+            ext = ET.SubElement(ET.SubElement(root, f"{{{MAIN}}}extLst"), f"{{{MAIN}}}ext", uri="{custom}")
+            attrs = {"ref": ref, "description": "原樣保留"}
+            if sheet_name:
+                attrs["sheet"] = sheet_name
+            scope = ET.SubElement(ext, f"{{{namespace}}}scope")
+            ET.SubElement(scope, f"{{{namespace}}}span", **attrs)
+            ET.SubElement(ext, f"{{{namespace}}}preferences", theme="bright", zoom="100")
+            return ET.tostring(root)
+
+        main, unrelated = "xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"
+        self.amend({main: lambda data: add_extension(data, ref="A1:A2"),
+                    unrelated: lambda data: add_extension(data, ref="B2:D2"),
+                    "customXml/standalone.xml": lambda _: b"<detached><formula>D2</formula></detached>"})
+        export_excel(self.source, self.output, self.jobs("A"))
+        self.preserved_parts({main})
+        with ZipFile(self.source) as original, ZipFile(self.output) as output:
+            def extension(archive):
+                root = ET.fromstring(archive.read(main))
+                return ET.tostring(root.find(f"{{{MAIN}}}extLst"))
+            self.assertEqual(extension(original), extension(output))
+
+        def change_scope(data):
+            root = ET.fromstring(data)
+            scope = root.find(f".//{{{namespace}}}scope")
+            scope.set("sheet", "資料工作表")
+            return ET.tostring(root)
+
+        prior = self.output.read_bytes()
+        self.amend({unrelated: change_scope})
+        with self.assertRaisesRegex(UnsafeWorkbook, "無關資料.*進階工作表擴充.*B2:D2.*範圍會受插欄影響"):
+            export_excel(self.source, self.output, self.jobs("A"))
+        self.assertEqual(self.output.read_bytes(), prior)
+
+    def test_related_unknown_xml_is_checked_after_plan_and_only_for_relevant_coordinates(self):
+        book, _ = self.new_book()
+        book.save(self.source)
+        book.close()
+        part = "xl/worksheets/config/metadata.xml"
+
+        def relations(_):
+            root = ET.Element(f"{{{PACKAGE}}}Relationships")
+            ET.SubElement(root, f"{{{PACKAGE}}}Relationship", Id="rIdVendor",
+                          Type="urn:example:supplement", Target="config/metadata.xml")
+            return ET.tostring(root)
+
+        self.amend({SHEET_RELS: relations,
+                    part: lambda _: b'<metadata xmlns="urn:example:data"><settings revision="3" /></metadata>'})
+        task = self.jobs("A")
+        with ZipFile(self.source) as original:
+            package = WorkbookPackage(original, self.source, self.output)
+            self.assertFalse(package.sheets)
+            plans = package.plans(task)
+            self.assertEqual(plans["資料工作表"].insertions, (2,))
+            self.assertEqual(package.relationship_cache.keys(), {"_rels/.rels", "xl/_rels/workbook.xml.rels"})
+        export_excel(self.source, self.output, task)
+        self.preserved_parts({"xl/worksheets/sheet1.xml"})
+
+        self.amend({part: lambda _: b'<metadata xmlns="urn:example:data"><watch ref="D2"/></metadata>'})
+        output = self.output.read_bytes()
+        with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*supplement.*D2.*受插欄影響"):
+            export_excel(self.source, self.output, task)
+        self.assertEqual(self.output.read_bytes(), output)
