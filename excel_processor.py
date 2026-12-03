@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import tempfile
-import warnings
 from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import dataclass, field
@@ -16,8 +16,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.utils.cell import coordinate_from_string, column_index_from_string, get_column_letter
 from openpyxl.utils.exceptions import CellCoordinatesException
 
-MAX_COLUMN = 16384
-MAX_ROW = 1048576
+from excel_output import MAX_COLUMN, MAX_ROW, WorkbookPackage
 SEPARATORS = ";；,，"
 SEPARATOR_CHARACTERS = SEPARATORS + " \t\r\n"
 IGNORED = "已忽略"
@@ -363,107 +362,13 @@ def validate_excel_text(text):
         raise ValueError("結果文字含 Excel 無法儲存的字元")
 
 
-# openpyxl 往返時會捨棄部分 OOXML 組件。只接受有明確處理的組件。
-SUPPORTED_PART = re.compile(
-    r"(?:\[Content_Types\]\.xml|_rels/\.rels|docProps/(?:app|core|custom)\.xml|"
-    r"xl/(?:workbook\.xml|_rels/workbook\.xml\.rels|styles\.xml|sharedStrings\.xml|"
-    r"theme/theme\d+\.xml|worksheets/sheet\d+\.xml|vbaProject\.bin))"
-)
-
-
-def _check_package(path):
-    with ZipFile(path) as archive:
-        extra = [name for name in archive.namelist()
-                 if not name.endswith("/") and not SUPPORTED_PART.fullmatch(name)]
-    if extra:
-        raise ValueError("活頁簿含無法安全保留的 Excel 組件（如圖表、表格、連結或進階格式）："
-                         + extra[0])
-    if path.suffix.lower() != ".xlsm" and has_vba(path):
-        raise ValueError("含巨集的來源須使用 .xlsm 副檔名")
-
-
 def has_vba(path):
     with ZipFile(path) as archive:
         return "xl/vbaProject.bin" in archive.namelist()
 
 
-def _check_workbook(book):
-    if book.defined_names or book._external_links:
-        raise ValueError("活頁簿含定義名稱或外部連結，無法安全更新其欄位相依關係")
-    for sheet in book.worksheets:
-        if (sheet.merged_cells or sheet.tables or sheet.auto_filter.ref
-                or sheet.conditional_formatting or sheet.data_validations.dataValidation
-                or sheet.defined_names or sheet.print_area or sheet.print_title_cols
-                or sheet.print_title_rows or sheet.freeze_panes or sheet.col_breaks.brk
-                or sheet.protection.sheet
-                or any(view.pane or view.topLeftCell for view in sheet.views.sheetView)):
-            raise ValueError(f"工作表「{sheet.title}」含合併儲存格、表格、篩選或其他欄位相依設定，已停止輸出")
-        if any(cell.data_type == "f" for cell in sheet._cells.values()):
-            raise ValueError(f"工作表「{sheet.title}」含公式，無法安全更新欄位參照")
-
-
-def _write_text(cell, text):
-    if text:
-        cell.value = text
-        # 映射結果即使以 = 開頭，也應以原樣文字儲存。
-        cell.data_type = "s"
-
-
-def _insert_results(sheet, column, jobs):
-    """稀疏移動既有儲存格；明確搬移欄寬與群組範圍。"""
-    count = len(jobs)
-    position = column + 1
-    dimensions = list(sheet.column_dimensions.values())
-    source_dimension = None
-    for dimension in dimensions:
-        first = dimension.min or column_index_from_string(dimension.index)
-        last = dimension.max or first
-        if first <= column <= last:
-            source_dimension = copy(dimension)
-        if last + count > MAX_COLUMN and last >= position:
-            raise ValueError("插入結果欄會超出 Excel 欄位上限")
-        if first >= position:
-            del sheet.column_dimensions[dimension.index]
-            dimension.min, dimension.max = first + count, last + count
-        elif last >= position:
-            dimension.max = last + count
-    for dimension in dimensions:
-        if dimension.min and dimension.index != get_column_letter(dimension.min):
-            dimension.index = get_column_letter(dimension.min)
-            sheet.column_dimensions[dimension.index] = dimension
-    if max(sheet.max_column, column) + count > MAX_COLUMN:
-        raise ValueError("插入結果欄會超出 Excel 欄位上限")
-    source_styles = []
-    for (row, old_column), cell in sorted(sheet._cells.items(), key=lambda item: -item[0][1]):
-        if old_column >= position:
-            del sheet._cells[row, old_column]
-            cell.column += count
-            sheet._cells[row, cell.column] = cell
-        elif old_column == column and cell.has_style:
-            source_styles.append((row, cell._style))
-    for offset, (scan, header, create_header) in enumerate(jobs):
-        result_column = position + offset
-        if source_dimension:
-            letter = get_column_letter(result_column)
-            dimension = copy(source_dimension)
-            dimension.index = letter
-            dimension.min = dimension.max = result_column
-            # 跨過插入點的群組已擴張，結果欄自動繼承其設定。
-            if not (source_dimension.max and source_dimension.max >= position):
-                sheet.column_dimensions[letter] = dimension
-        for row, style in source_styles:
-            sheet.cell(row, result_column)._style = copy(style)
-        if create_header and scan.start_row > 1:
-            validate_excel_text(header)
-            _write_text(sheet.cell(scan.start_row - 1, result_column), header)
-        for entry in scan.entries:
-            for row in entry.rows:
-                _write_text(sheet.cell(row, result_column), entry.conversion.result)
-    sheet._current_row = sheet.max_row
-
-
-def export_excel(source: Path, destination: Path, jobs, *, verify_source=None):
-    """依工作表及原始欄位批次插欄，檢查通過後才原子替換目的檔。"""
+def export_excel(source: Path, destination: Path, jobs, *, verify_source=None, append=False):
+    """檢查 OOXML 後寫入結果欄，成功才原子替換目的檔。"""
     check_extension(source)
     check_extension(destination)
     if (source.resolve() == destination.resolve()
@@ -471,46 +376,35 @@ def export_excel(source: Path, destination: Path, jobs, *, verify_source=None):
         raise ValueError("輸出檔不可覆蓋原始 Excel")
     if source.suffix.lower() != destination.suffix.lower():
         raise ValueError("輸出副檔名必須與來源相同")
+    jobs = list(jobs)
     if not jobs:
         raise ValueError("請先建立並轉換任務")
-    by_sheet = defaultdict(lambda: defaultdict(list))
-    for scan, header, create_header in jobs:
-        if scan.count("轉換失敗"):
-            raise ValueError("轉換含失敗資料，請先修正")
-        by_sheet[scan.sheet_name][scan.column].append((scan, header, create_header))
+    if any(scan.count("轉換失敗") for scan, _, _ in jobs):
+        raise ValueError("轉換含失敗資料，請先修正")
     if verify_source:
         verify_source()
-    _check_package(source)
     temporary = None
-    book = None
     try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", category=UserWarning, module="openpyxl.*")
-            book = load_workbook(source, keep_vba=source.suffix.lower() == ".xlsm",
-                                 data_only=False, rich_text=True)
-        _check_workbook(book)
-        for name, columns in by_sheet.items():
-            if name not in book.sheetnames:
-                raise ValueError("找不到指定工作表")
-            for column in sorted(columns, reverse=True):
-                _insert_results(book[name], column, columns[column])
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=destination.suffix,
-                                         delete=False) as stream:
-            temporary = Path(stream.name)
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", category=UserWarning, module="openpyxl.*")
-            book.save(temporary)
+        with ZipFile(source) as original:
+            package = WorkbookPackage(original, source, destination)
+            plans = package.plans(jobs, append)
+            changes = package.rewrite(plans, validate_excel_text)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=destination.suffix,
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+            with ZipFile(temporary, "w") as output:
+                output.comment = original.comment
+                for entry in original.infolist():
+                    if entry.filename in changes:
+                        output.writestr(copy(entry), changes[entry.filename])
+                    else:
+                        with original.open(entry) as incoming, output.open(copy(entry), "w") as outgoing:
+                            shutil.copyfileobj(incoming, outgoing)
         if verify_source:
             verify_source()
         os.replace(temporary, destination)
-    except UserWarning as exc:
-        raise ValueError("活頁簿含 openpyxl 無法安全保留的 Excel 結構，已停止輸出") from exc
     finally:
-        if book:
-            book.close()
-        if book and book.vba_archive:
-            book.vba_archive.close()
         if temporary:
             temporary.unlink(missing_ok=True)
 
@@ -520,13 +414,13 @@ def process_excel(source: Path, destination: Path, sheet_name: str, start_cell: 
                   unknown_behavior: str = "keep", remove_duplicates: bool = True,
                   result_header: str = "轉換結果", create_header: bool = True,
                   progress=None, *, input_enabled=True, output_enabled=None,
-                  append_enabled=False, append_text="") -> dict[str, int]:
+                  append_enabled=False, append_text="", append=False) -> dict[str, int]:
     """相容既有單欄入口，使用相同的掃描與插欄流程。"""
     scan = scan_excel(source, sheet_name, start_cell, rules, input_delimiter, output_delimiter,
                       unknown_behavior, remove_duplicates, input_enabled=input_enabled,
                       output_enabled=bool(output_delimiter) if output_enabled is None else output_enabled,
                       append_enabled=append_enabled, append_text=append_text,
                       progress=progress)
-    export_excel(source, destination, [(scan, result_header, create_header)])
+    export_excel(source, destination, [(scan, result_header, create_header)], append=append)
     unknown = {code for entry in scan.entries for code in entry.conversion.unknown}
     return {"processed": scan.total, "unknown": len(unknown)}

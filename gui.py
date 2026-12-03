@@ -15,6 +15,7 @@ from config_manager import (
     template_payload, validate_settings, validate_task_config, validate_name, write_json,
 )
 from conversion_tasks import DONE, FAILED, RUNNING, TaskSession, workbook_digest
+from excel_output import InsertionBlocked
 from excel_processor import check_extension, get_sheet_names, has_vba
 from file_drop import dropped_path, register_file_drop
 from preview_window import PreviewWindow, scroll_table, scroll_text
@@ -911,7 +912,23 @@ class MainWindow:
                 self.status_var.set("Excel 輸出完成")
                 messagebox.showinfo("輸出成功", f"已儲存至\n{name}", parent=self.root)
 
-            self._background("正在檢查並輸出 Excel…", lambda progress: self.session.export(Path(name)), exported)
+            def failed(exc):
+                if isinstance(exc, InsertionBlocked):
+                    if messagebox.askyesno(
+                        "改將結果新增至工作表最右側？",
+                        f"{exc}\n\n已確認可保留原有座標。是否將所有轉換結果新增至各工作表最右側？",
+                        parent=self.root,
+                    ):
+                        self._background("正在輸出至工作表最右側…",
+                                         lambda progress: self.session.export(Path(name), append=True),
+                                         exported)
+                    else:
+                        self.status_var.set("已取消輸出")
+                else:
+                    messagebox.showerror("輸出失敗", str(exc), parent=self.root)
+
+            self._background("正在檢查並輸出 Excel…",
+                             lambda progress: self.session.export(Path(name)), exported, failed)
 
     def _background(self, message, work, success, failure=None, display_progress=None):
         self.busy = True
