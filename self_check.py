@@ -77,6 +77,9 @@ def _check_edges():
     rules = {"99": "一般", "02": "噪音"}
     assert transform_cell("99;88;99;02", rules, ";", ";", list(rules)) == "一般;噪音;88"
     assert transform_cell("99;88", rules, ";", ";", list(rules), False) == "一般"
+    assert transform_cell(
+        "99;88", rules, ";", ";", list(rules), False, append_enabled=True, append_text="MHQ"
+    ) == "一般;MHQ"
     return "PASS", "處理正確"
 
 

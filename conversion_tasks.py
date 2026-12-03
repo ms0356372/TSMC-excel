@@ -83,6 +83,8 @@ class TaskSession:
         self.verify_source()
         scan = scan_excel(
             self.path, sheet, progress=progress,
+            append_enabled=settings.get("append_enabled", False),
+            append_text=settings.get("append_text", ""),
             **{key: settings[key] for key in (
                 "start_cell", "rules", "input_delimiter", "output_delimiter",
                 "unknown_behavior", "remove_duplicates", "input_enabled", "output_enabled",

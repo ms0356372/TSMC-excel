@@ -104,7 +104,7 @@ class MainWindow:
         self._layout()
         self._refresh_rules()
         self._refresh_templates()
-        self._sync_delimiters()
+        self._sync_string_inputs()
         for variable in (*self.editor.values(), self.sheet_var):
             variable.trace_add("write", self._settings_changed)
         self.sheet_var.trace_add("write", self._show_source_sheet)
@@ -185,6 +185,10 @@ class MainWindow:
         ttk.Label(unknown_row, text="未知代碼").pack(side="left", padx=(0, 4))
         ttk.Combobox(unknown_row, textvariable=self.editor["unknown_behavior"], state="readonly",
                      values=list(UNKNOWN_LABELS.values()), width=16).pack(side="left")
+        ttk.Checkbutton(unknown_row, text="統一附加字串", variable=self.editor["append_enabled"]).pack(
+            side="left", padx=(15, 4))
+        self.append_entry = ttk.Entry(unknown_row, textvariable=self.editor["append_text"], width=16)
+        self.append_entry.pack(side="left", fill="x", expand=True)
 
         self.tabs = ttk.Notebook(root)
         self.tabs.grid(row=4, column=0, sticky="nsew", padx=12, pady=5)
@@ -288,12 +292,13 @@ class MainWindow:
         self._refresh_rules()
         self._settings_changed()
 
-    def _sync_delimiters(self):
+    def _sync_string_inputs(self):
         for key, entry in self.delimiter_entries.items():
             entry.state(["!disabled" if self.editor[key + "_enabled"].get() else "disabled"])
+        self.append_entry.state(["!disabled" if self.editor["append_enabled"].get() else "disabled"])
 
     def _settings_changed(self, *_):
-        self._sync_delimiters()
+        self._sync_string_inputs()
         if None in self.previews:
             self.previews[None].invalidate()
         self._schedule_save()
@@ -878,8 +883,17 @@ class MainWindow:
     def export(self):
         self._require_no_edit()
         self._require_workbook()
-        if not self.session.tasks or any(task.status != DONE for task in self.session.tasks):
+        if not self.session.tasks or any(task.status != DONE or task.result is None for task in self.session.tasks):
             raise ValueError("所有任務都須成功轉換後才能輸出")
+        ignored = [task.result.statistics.ignored_cells for task in self.session.tasks]
+        if any(ignored) and not messagebox.askyesno(
+            "確認忽略內容",
+            f"{sum(count > 0 for count in ignored):,} 項任務有忽略內容，"
+            f"共影響 {sum(ignored):,} 筆儲存格（各任務分別計算）。"
+            "\n可在各任務的「忽略內容統計」查看明細。是否繼續輸出？",
+            parent=self.root,
+        ):
+            return
         path = self.session.path
         if path.suffix.lower() == ".xlsm" and has_vba(path) and not messagebox.askyesno(
             "Excel 巨集提醒", "將保留 VBA 巨集。插入欄位可能影響巨集中寫死的欄位位置，"
