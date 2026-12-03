@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -58,34 +57,54 @@ def run(command: list[str], stage: str) -> None:
 
 
 def remove_old_outputs() -> None:
-    """只清除本專案已知的 PyInstaller 與 release 產物。"""
+    """清除 PyInstaller 暫存產物，保留已驗證的 release。"""
     for folder in (ROOT / "build", ROOT / "dist"):
         if folder.exists():
             shutil.rmtree(folder)
     if SPEC_PATH.exists():
         SPEC_PATH.unlink()
-    # 舊版 release 不可在本次 EXE 驗證前繼續冒充新成品。
-    if RELEASE_PATH.exists():
-        RELEASE_PATH.unlink()
-    release_dir = RELEASE_PATH.parent
-    if release_dir.exists() and not any(release_dir.iterdir()):
-        release_dir.rmdir()
 
 
 def verify_executable() -> None:
-    """啟動 windowed EXE，等待其將完整 Self Test 寫入暫存文字檔。"""
-    result_path = Path(tempfile.gettempdir()) / "excel_tool_self_test.txt"
-    result_path.unlink(missing_ok=True)
-    subprocess.Popen([str(EXE_PATH), "--self-test", "--result-file", str(result_path)], cwd=ROOT)
-    deadline = time.monotonic() + 90
-    while time.monotonic() < deadline and not result_path.exists():
-        time.sleep(0.25)
-    if not result_path.exists():
-        raise BuildFailure("EXE Self Test 逾時，未產生結果檔")
-    content = result_path.read_text(encoding="utf-8-sig")
-    show(content.rstrip())
-    if not content.splitlines() or content.splitlines()[0].strip() != "PASS":
-        raise BuildFailure("EXE Self Test 回報 FAIL")
+    """同時確認 windowed EXE 回傳的結束碼及本次專屬結果檔。"""
+    with tempfile.TemporaryDirectory(prefix="excel_tool_build_") as folder:
+        result_path = Path(folder) / "self-test.txt"
+        try:
+            process = subprocess.run(
+                [str(EXE_PATH), "--self-test", "--result-file", str(result_path)],
+                cwd=ROOT, timeout=90,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BuildFailure("EXE Self Test 執行逾時") from exc
+        content = result_path.read_text(encoding="utf-8-sig") if result_path.is_file() else ""
+        if content:
+            show(content.rstrip())
+        if process.returncode or not content.splitlines() or content.splitlines()[0].strip() != "PASS":
+            raise BuildFailure(f"EXE Self Test 未通過（exit code {process.returncode}）")
+
+
+def publish_executable():
+    RELEASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=RELEASE_PATH.parent, suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        shutil.copy2(EXE_PATH, temporary)
+        temporary.replace(RELEASE_PATH)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def report_large_executable():
+    show("[警告] EXE 超過 50 MB。單檔封裝包含 Python、Tcl/Tk 及相依檔案。")
+    try:
+        from PyInstaller.archive.readers import CArchiveReader
+
+        entries = CArchiveReader(str(RELEASE_PATH)).toc
+        largest = sorted(entries.items(), key=lambda item: item[1][1], reverse=True)[:5]
+        for name, (_, compressed, *_rest) in largest:
+            show(f"  {name}：{compressed / 1024 / 1024:.1f} MB（壓縮後）")
+    except Exception as exc:
+        show(f"無法讀取封裝清單：{exc}")
 
 
 def build(check_only: bool = False) -> None:
@@ -103,8 +122,8 @@ def build(check_only: bool = False) -> None:
     show("[3/9] 安裝/確認必要套件...")
     run([python, "-m", "pip", "install", "-r", "requirements.txt"], "套件安裝")
     run([python, "-c", "import openpyxl, PyInstaller; print('openpyxl / PyInstaller: PASS')"], "套件匯入")
-    show("[4/9] 執行核心單元測試...")
-    run([python, "test_transform.py"], "核心單元測試")
+    show("[4/9] 執行自動測試...")
+    run([python, "-m", "unittest", "discover", "-v"], "自動測試")
     show("[5/9] 執行 Python Self Test...")
     run([python, "main.py", "--self-test"], "Python Self Test")
     if check_only:
@@ -123,14 +142,15 @@ def build(check_only: bool = False) -> None:
     show(f"[成功] {EXE_PATH}")
     show("[9/9] 執行 EXE Self Test...")
     verify_executable()
-    RELEASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(EXE_PATH, RELEASE_PATH)
+    publish_executable()
     size_mb = RELEASE_PATH.stat().st_size / 1024 / 1024
     show("=" * 40)
     show("BUILD SUCCESS")
     show(f"版本：v{APP_VERSION}")
     show(f"正式 EXE：{RELEASE_PATH}")
     show(f"EXE 大小：{size_mb:.1f} MB")
+    if size_mb > 50:
+        report_large_executable()
 
 
 def main() -> int:
