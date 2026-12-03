@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from openpyxl import Workbook, load_workbook
 from excel_processor import parse_start_cell, process_excel, transform_cell
+from test_excel_com_support import simulated_excel
 
 RULES={"99":"一般","02":"噪音","03":"游離輻射"}; ORDER=list(RULES)
 class TransformTests(unittest.TestCase):
@@ -31,7 +32,8 @@ class ExcelTests(unittest.TestCase):
    ws["E3"]="特殊作業"; values=["99;03;02","02;99","03","99 ; 03 ; 02","99;99;02","99;88;02"]
    for row,value in enumerate(values,4):ws.cell(row,5,value)
    ws["F3"]="部門";ws["F4"]="A部門";wb.save(src)
-   result=process_excel(src,dst,"資料","E4",[{"source":k,"target":v} for k,v in RULES.items()],";",";",result_header="特殊作業轉換")
+   with simulated_excel():
+    result=process_excel(src,dst,"資料","E4",[{"source":k,"target":v} for k,v in RULES.items()],";",";",result_header="特殊作業轉換")
    out=load_workbook(dst);sheet=out["資料"]
    self.assertEqual([sheet.cell(r,5).value for r in range(4,10)],values)
    self.assertEqual([sheet.cell(r,6).value for r in range(3,10)],["特殊作業轉換","一般;噪音;游離輻射","一般;噪音","游離輻射","一般;噪音;游離輻射","一般;噪音","一般;噪音;88"])

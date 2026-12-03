@@ -61,7 +61,7 @@ class BuildWorkflow(unittest.TestCase):
         for _ in range(3):
             with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"APPDATA": folder}):
                 results = run_self_check()
-                self.assertTrue(all(item["status"] == "PASS" for item in results))
+                self.assertFalse(any(item["status"] == "FAIL" for item in results))
                 self.assert_and_remove_self_test_log(folder, "[PASS]")
             self.assertFalse(Path(folder).exists())
 

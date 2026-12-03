@@ -9,6 +9,7 @@ from openpyxl import Workbook, load_workbook
 from config_manager import CONFIG_VERSION, DEFAULT_SETTINGS, load_config, save_config, validate_settings
 from conversion_tasks import DONE, STALE, TaskSession, workbook_digest
 from excel_processor import scan_excel, transform_cell
+from test_excel_com_support import simulated_excel
 
 RULES = [
     {"source": "99", "target": "一般,噪音"},
@@ -126,7 +127,8 @@ class StatisticsWorkflow(unittest.TestCase):
         first.status = DONE
         self.assertEqual(first.result.entries[0].conversion.result, "一般,噪音;一般,噪音;Z")
         destination = self.folder / "輸出.xlsx"
-        session.export(destination)
+        with simulated_excel():
+            session.export(destination)
         book = load_workbook(destination)
         try:
             self.assertEqual(book.active.max_column, 3)

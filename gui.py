@@ -989,7 +989,7 @@ def launch_with_splash() -> None:
     """用 after 逐項呈現背景檢查結果，完成後才進主畫面。"""
     root=tk.Tk();root.title("程式啟動檢查");root.geometry("520x380");root.resizable(False,False)
     ttk.Label(root,text=APP_NAME,font=("Microsoft JhengHei",18,"bold")).pack(pady=(18,4));ttk.Label(root,text="系統檢查中…").pack()
-    box=tk.Text(root,height=12,width=58,state="disabled");box.pack(padx=15,pady=10);bar=ttk.Progressbar(root,maximum=8);bar.pack(fill="x",padx=25);events=queue.Queue()
+    box=tk.Text(root,height=12,width=58,state="disabled");box.pack(padx=15,pady=10);bar=ttk.Progressbar(root,maximum=9);bar.pack(fill="x",padx=25);events=queue.Queue()
     def callback(item,count):events.put((item,count))
     def worker():events.put(("finished",run_self_check(callback)))
     def poll():
@@ -998,7 +998,9 @@ def launch_with_splash() -> None:
                 item,count=events.get_nowait()
                 if item=="finished":
                     if any(x["status"]=="FAIL" for x in count):
-                        messagebox.showerror("程式啟動檢查失敗","無法通過啟動檢查，請查看 logs 資料夾。")
+                        messagebox.showerror("程式啟動檢查失敗", "\n".join(
+                            f"{check['name']}：{check['message']}" for check in count if check["status"] == "FAIL"),
+                            parent=root)
                         ttk.Button(root,text="開啟錯誤紀錄資料夾",command=lambda:os.startfile(get_app_dir()/"logs")).pack();return
                     root.destroy();main=tk.Tk();MainWindow(main);main.mainloop();return
                 symbol={"PASS":"✓","WARNING":"!","FAIL":"✕"}[item["status"]];box["state"]="normal";box.insert("end",f"[{symbol}] {item['name']}：{item['message']}\n");box.see("end");box["state"]="disabled";bar["value"]=count
