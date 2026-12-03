@@ -71,7 +71,7 @@ def verify_executable() -> None:
         result_path = Path(folder) / "self-test.txt"
         try:
             process = subprocess.run(
-                [str(EXE_PATH), "--self-test", "--result-file", str(result_path)],
+                [str(EXE_PATH), "--self-test", "--check-drag-drop", "--result-file", str(result_path)],
                 cwd=ROOT, timeout=90,
             )
         except subprocess.TimeoutExpired as exc:
@@ -121,7 +121,8 @@ def build(check_only: bool = False) -> None:
     run([python, "-m", "pip", "--version"], "pip 檢查")
     show("[3/9] 安裝/確認必要套件...")
     run([python, "-m", "pip", "install", "-r", "requirements.txt"], "套件安裝")
-    run([python, "-c", "import openpyxl, PyInstaller; print('openpyxl / PyInstaller: PASS')"], "套件匯入")
+    run([python, "-c", "import openpyxl, PyInstaller, tkinterdnd2; "
+         "print('openpyxl / PyInstaller / tkinterdnd2: PASS')"], "套件匯入")
     show("[4/9] 執行自動測試...")
     run([python, "-m", "unittest", "discover", "-v"], "自動測試")
     show("[5/9] 執行 Python Self Test...")
