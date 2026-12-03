@@ -1,12 +1,15 @@
 """一份活頁簿的任務設定與記憶體暫存。"""
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import file_digest
 from pathlib import Path
+import json
 
 from config_manager import validate_task_config
-from excel_processor import Scan, export_excel, scan_excel
+from excel_com import build_plan, formula_warnings
+from excel_processor import Scan, export_excel, scan_excel, validate_excel_text
 
 PENDING = "待轉換"
 RUNNING = "轉換中"
@@ -39,11 +42,13 @@ class TaskSession:
         self.path: Path | None = None
         self.digest: bytes | None = None
         self.tasks: list[Task] = []
+        self._scans = OrderedDict()
         self.exported = False
 
     def open(self, path, digest):
         self.path, self.digest = path, digest
         self.tasks.clear()
+        self._scans.clear()
         self.exported = False
 
     @property
@@ -58,6 +63,7 @@ class TaskSession:
         except OSError:
             current = None
         if current != self.digest:
+            self._scans.clear()
             raise ValueError("原始 Excel 已變更或無法讀取，請重新匯入後再轉換")
 
     def add(self, config):
@@ -81,22 +87,35 @@ class TaskSession:
 
     def scan(self, sheet, settings, progress=None):
         self.verify_source()
-        scan = scan_excel(
-            self.path, sheet, progress=progress,
-            append_enabled=settings.get("append_enabled", False),
-            append_text=settings.get("append_text", ""),
-            **{key: settings[key] for key in (
-                "start_cell", "rules", "input_delimiter", "output_delimiter",
-                "unknown_behavior", "remove_duplicates", "input_enabled", "output_enabled",
-            )},
-        )
+        options = {key: settings[key] for key in (
+            "start_cell", "rules", "input_delimiter", "output_delimiter",
+            "unknown_behavior", "remove_duplicates", "input_enabled", "output_enabled",
+        )}
+        options.update(append_enabled=settings.get("append_enabled", False),
+                       append_text=settings.get("append_text", ""))
+        key = (sheet, json.dumps(options, sort_keys=True, ensure_ascii=False))
+        cached = self._scans.get(key)
+        if cached is not None:
+            self._scans.move_to_end(key)
+            return cached
+        scan = scan_excel(self.path, sheet, progress=progress, **options)
         self.verify_source()
+        self._scans[key] = scan
+        if len(self._scans) > 4:
+            self._scans.popitem(last=False)
         return scan
 
-    def export(self, destination):
+    def _jobs(self):
         if not self.tasks or any(task.status != DONE or task.result is None for task in self.tasks):
             raise ValueError("所有任務都須成功轉換後才能輸出")
-        export_excel(self.path, destination, [
-            (task.result, task.settings["result_header"], task.settings["create_header"])
-            for task in self.tasks
-        ], verify_source=self.verify_source)
+        return [(task.result, task.settings["result_header"], task.settings["create_header"],
+                 task.settings["write_mode"]) for task in self.tasks]
+
+    def prepare_export(self):
+        self.verify_source()
+        plan = build_plan(self._jobs(), validate_excel_text)
+        return plan, formula_warnings(self.path, plan)
+
+    def export(self, destination, *, plan=None, expected_destination=...):
+        export_excel(self.path, destination, self._jobs(), verify_source=self.verify_source,
+                     plan=plan, expected_destination=expected_destination)

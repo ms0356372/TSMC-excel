@@ -1,7 +1,9 @@
 """啟動及打包後共用的自我檢查。"""
 from __future__ import annotations
 
+import os
 import sys
+from contextlib import closing
 import tempfile
 import traceback
 from pathlib import Path
@@ -10,12 +12,12 @@ from openpyxl import Workbook, load_workbook
 from config_manager import get_app_dir, load_config
 from excel_com import ExcelApplication
 from excel_processor import transform_cell
+from file_drop import verify_file_drop
 from logger import self_check_logging
 from version import APP_VERSION
 
 
-def run_self_check(callback=None) -> list[dict[str, str]]:
-    """逐項執行檢查並回報 PASS/WARNING/FAIL；callback 可供 splash 即時更新。"""
+def _run_checks(checks, callback=None):
     with self_check_logging() as log:
         results: list[dict[str, str]] = []
 
@@ -27,16 +29,48 @@ def run_self_check(callback=None) -> list[dict[str, str]]:
             item = {"name": name, "status": status, "message": message}; results.append(item)
             log.info("[%s] %s: %s", status, name, message)
             if callback: callback(item, len(results))
-        check("程式版本", lambda: ("PASS", f"v{APP_VERSION}"))
-        check("設定資料夾", lambda: _check_directory())
-        check("設定檔", lambda: _check_config())
-        check("Excel 模組", lambda: ("PASS", "openpyxl 正常"))
-        check("Microsoft Excel COM", _check_excel_com)
-        check("核心轉換", lambda: _check_transform())
-        check("寫入權限", lambda: _check_write())
-        check("暫存 Excel 與中文", lambda: _check_excel())
-        check("未知代碼與重複值", lambda: _check_edges())
+        for name, action in checks:
+            check(name, action)
         return results
+
+
+def run_startup_check(callback=None):
+    """檢查主畫面所需項目，將已讀取的設定交給 GUI。"""
+    config = None
+
+    def read_config():
+        nonlocal config
+        config, repaired = load_config()
+        return ("WARNING", "設定損壞，已備份並重建") if repaired else ("PASS", "正常")
+
+    results = _run_checks((
+        ("程式版本", lambda: ("PASS", f"v{APP_VERSION}")),
+        ("必要模組", lambda: ("PASS", "Tkinter／ttk、openpyxl 已載入")),
+        ("設定資料夾", _check_directory),
+        ("設定檔", read_config),
+        ("設定寫入權限", lambda: _check_write(get_app_dir())),
+    ), callback)
+    return results, config
+
+
+def run_self_check(callback=None, *, check_drag_drop=False) -> list[dict[str, str]]:
+    """逐項診斷，提供獨立打包及手動驗證。"""
+    checks = [
+        ("程式版本", lambda: ("PASS", f"v{APP_VERSION}")),
+        ("設定資料夾", _check_directory),
+        ("設定檔", _check_config),
+        ("Excel 模組", lambda: ("PASS", "openpyxl 正常")),
+        ("Microsoft Excel COM", _check_excel_com),
+        ("核心轉換", _check_transform),
+        ("寫入權限", _check_write),
+        ("暫存 Excel、中文與前導零", _check_excel),
+        ("未知代碼與重複值", _check_edges),
+    ]
+    if check_drag_drop or sys.platform in ("win32", "darwin") or os.environ.get("DISPLAY"):
+        checks.append(("Excel 拖放", lambda: ("PASS", f"已註冊 TkDND {verify_file_drop()} 檔案拖放")))
+    else:
+        checks.append(("Excel 拖放", lambda: ("WARNING", "此環境沒有桌面顯示可供檢查拖放。")))
+    return _run_checks(checks, callback)
 
 
 def _check_directory():
@@ -61,9 +95,10 @@ def _check_transform():
     return "PASS", "排序正確"
 
 
-def _check_write():
-    with tempfile.NamedTemporaryFile(prefix="excel_tool_", delete=True) as stream: stream.write(b"ok")
-    return "PASS", "暫存目錄可寫入"
+def _check_write(directory=None):
+    with tempfile.NamedTemporaryFile(prefix="excel_tool_", dir=directory) as stream:
+        stream.write(b"ok")
+    return "PASS", "資料夾可寫入"
 
 
 def _check_excel():
@@ -71,16 +106,13 @@ def _check_excel():
         path = Path(folder) / "中文測試.xlsx"
         book = Workbook()
         try:
-            book.active["A1"] = "中文測試"
+            book.active.append(("中文測試", "02"))
             book.save(path)
         finally:
             book.close()
-        with path.open("rb") as stream:
-            loaded = load_workbook(stream, read_only=True)
-            try:
-                assert loaded.active["A1"].value == "中文測試"
-            finally:
-                loaded.close()
+        with path.open("rb") as stream, closing(load_workbook(stream, read_only=True)) as loaded:
+            with closing(loaded.active.iter_rows(min_row=1, max_row=1, values_only=True)) as rows:
+                assert next(rows) == ("中文測試", "02")
     return "PASS", "建立、儲存、讀取正常"
 
 

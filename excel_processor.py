@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from zipfile import ZipFile
@@ -12,7 +13,8 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.utils.cell import coordinate_from_string, column_index_from_string, get_column_letter
 from openpyxl.utils.exceptions import CellCoordinatesException
 
-from excel_com import MAX_COLUMN, MAX_ROW, publish_excel
+from excel_com import INSERT_RIGHT, MAX_COLUMN, MAX_ROW, publish_excel
+from excel_reader import stored_rows
 SEPARATORS = ";；,，"
 SEPARATOR_CHARACTERS = SEPARATORS + " \t\r\n"
 IGNORED = "已忽略"
@@ -182,13 +184,10 @@ def check_extension(path):
 
 def get_sheet_names(path: Path) -> list[str]:
     check_extension(path)
-    book = load_workbook(path, read_only=True)
-    try:
+    with path.open("rb") as stream, closing(load_workbook(stream, read_only=True, keep_links=False)) as book:
         if not book.worksheets:
             raise ValueError("活頁簿沒有可用的工作表")
         return [sheet.title for sheet in book.worksheets]
-    finally:
-        book.close()
 
 
 @dataclass
@@ -289,48 +288,48 @@ def scan_excel(path, sheet_name, start_cell, rules, input_delimiter, output_deli
         append_enabled=append_enabled, append_text=append_text,
     )
     groups = {}
-    total = blank = 0
-    book = load_workbook(path, read_only=True, data_only=False)
-    try:
+    total = nonblank = 0
+    with path.open("rb") as stream, closing(load_workbook(
+        stream, read_only=True, data_only=False, keep_links=False,
+    )) as book:
         if sheet_name not in [sheet.title for sheet in book.worksheets]:
             raise ValueError("找不到指定工作表")
         sheet = book[sheet_name]
         estimate = max(0, (sheet.max_row or 0) - start_row + 1)
-        # 直接掃描 XML 中的所有列，避免信任某些匯出工具留下的錯誤範圍。
-        sheet.reset_dimensions()
-        for row, (cell,) in enumerate(sheet.iter_rows(
-            min_row=start_row, min_col=column, max_col=column
-        ), start_row):
-            total += 1
-            raw = cell.value
-            if not normalize_value(raw):
-                blank += 1
-            else:
-                text = str(raw) if not hasattr(raw, "ref") else str(dict(raw))
-                key = (cell.data_type, type(raw), text)
-                if key not in groups:
-                    detail = None
-                    try:
-                        if cell.data_type == "e":
-                            raise ValueError("來源儲存格含 Excel 錯誤值")
-                        if cell.data_type == "f" and not isinstance(raw, str):
-                            raise ValueError("來源儲存格含進階 Excel 公式")
-                        detail = converter.convert(raw)
-                        validate_excel_text(detail.result)
-                        groups[key] = PreviewEntry(raw, detail)
-                    except ValueError as exc:
-                        groups[key] = PreviewEntry(raw if isinstance(raw, (str, int, float, bool)) else text,
-                                                   detail, str(exc))
-                groups[key].rows.append(row)
-            if progress and (total == 1 or total % 256 == 0):
-                progress(total, max(estimate, total))
-        if progress:
-            progress(total, total)
-        entries = list(groups.values())
-        return Scan(sheet_name, column, start_row, entries, total, blank,
-                    conversion_statistics(entries, mapping))
-    finally:
-        book.close()
+        next_update = 1
+        with stored_rows(sheet) as rows:
+            for row, cells in rows:
+                if row < start_row:
+                    continue
+                total = row - start_row + 1
+                cell = next((item for item in cells if item["column"] == column), None)
+                if cell is not None and normalize_value(cell["value"]):
+                    nonblank += 1
+                    raw, kind = cell["value"], cell["data_type"]
+                    text = str(raw) if not hasattr(raw, "ref") else str(dict(raw))
+                    key = (kind, type(raw), text)
+                    if key not in groups:
+                        detail = None
+                        try:
+                            if kind == "e":
+                                raise ValueError("來源儲存格含 Excel 錯誤值")
+                            if kind == "f" and not isinstance(raw, str):
+                                raise ValueError("來源儲存格含進階 Excel 公式")
+                            detail = converter.convert(raw)
+                            validate_excel_text(detail.result)
+                            groups[key] = PreviewEntry(raw, detail)
+                        except ValueError as exc:
+                            groups[key] = PreviewEntry(raw if isinstance(raw, (str, int, float, bool)) else text,
+                                                       detail, str(exc))
+                    groups[key].rows.append(row)
+                if progress and total >= next_update:
+                    progress(total, max(estimate, total))
+                    next_update = total + 1024
+    if progress:
+        progress(total, total)
+    entries = list(groups.values())
+    return Scan(sheet_name, column, start_row, entries, total, total - nonblank,
+                conversion_statistics(entries, mapping))
 
 
 def preview_rows(path: Path, sheet_name: str, start_cell: str, rules: list[dict[str, str]],
@@ -363,7 +362,8 @@ def has_vba(path):
         return "xl/vbaProject.bin" in archive.namelist()
 
 
-def export_excel(source: Path, destination: Path, jobs, *, verify_source=None):
+def export_excel(source: Path, destination: Path, jobs, *, verify_source=None, plan=None,
+                 expected_destination=...):
     """由 Excel 原生插欄並在完成驗證後發布輸出。"""
     check_extension(source)
     check_extension(destination)
@@ -372,23 +372,24 @@ def export_excel(source: Path, destination: Path, jobs, *, verify_source=None):
     jobs = list(jobs)
     if not jobs:
         raise ValueError("請先建立並轉換任務")
-    if any(scan.count("轉換失敗") for scan, _, _ in jobs):
-        raise ValueError("轉換含失敗資料，請先修正")
-    publish_excel(source, destination, jobs, validate_excel_text, verify_source)
+    publish_excel(source, destination, jobs, validate_excel_text, verify_source,
+                  plan=plan, expected_destination=expected_destination)
 
 
 def process_excel(source: Path, destination: Path, sheet_name: str, start_cell: str,
                   rules: list[dict[str, str]], input_delimiter: str, output_delimiter: str,
                   unknown_behavior: str = "keep", remove_duplicates: bool = True,
-                  result_header: str = "轉換結果", create_header: bool = True,
+                  result_header: str = "轉換結果", create_header: bool | None = None,
                   progress=None, *, input_enabled=True, output_enabled=None,
-                  append_enabled=False, append_text="") -> dict[str, int]:
+                  append_enabled=False, append_text="", write_mode=INSERT_RIGHT) -> dict[str, int]:
     """相容既有單欄入口，使用相同的掃描與插欄流程。"""
     scan = scan_excel(source, sheet_name, start_cell, rules, input_delimiter, output_delimiter,
                       unknown_behavior, remove_duplicates, input_enabled=input_enabled,
                       output_enabled=bool(output_delimiter) if output_enabled is None else output_enabled,
                       append_enabled=append_enabled, append_text=append_text,
                       progress=progress)
-    export_excel(source, destination, [(scan, result_header, create_header)])
+    if create_header is None:
+        create_header = write_mode == INSERT_RIGHT
+    export_excel(source, destination, [(scan, result_header, create_header, write_mode)])
     unknown = {code for entry in scan.entries for code in entry.conversion.unknown}
     return {"processed": scan.total, "unknown": len(unknown)}

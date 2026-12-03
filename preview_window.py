@@ -5,6 +5,7 @@ import csv
 import io
 import tkinter as tk
 from tkinter import ttk
+from config_manager import WRITE_MODE_LABELS
 
 from openpyxl.utils import get_column_letter
 
@@ -214,6 +215,7 @@ class PreviewWindow:
         self.summary.set(
             f"工作表 {scan.sheet_name}　開始儲存格 {settings['start_cell']}　掃描 {scan.total:,} 格"
             f"　不同原始內容 {len(scan.entries):,} 種\n"
+            f"結果寫入方式 {WRITE_MODE_LABELS[settings['write_mode']]}\n"
             f"空白 {scan.blank:,}　正常 {normal:,}　含未知字串／無符合規則 {unknown:,}　轉換失敗 {failed:,}"
         )
         statistics = scan.statistics

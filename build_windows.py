@@ -6,6 +6,12 @@ BAT 僅負責尋找 Python 與保留視窗；實際流程放在 Python，避免 
 from __future__ import annotations
 
 import argparse
+import json
+import platform
+import sysconfig
+from contextlib import contextmanager
+from importlib import metadata
+from time import perf_counter
 import os
 import shutil
 import subprocess
@@ -21,6 +27,9 @@ LOG_PATH = ROOT / "build_log.txt"
 EXE_PATH = ROOT / "dist" / f"{APP_NAME}.exe"
 RELEASE_PATH = ROOT / "release" / f"{APP_NAME}_v{APP_VERSION}.exe"
 SPEC_PATH = ROOT / f"{APP_NAME}.spec"
+PACKAGER_OPTIONS = ("--onefile", "--windowed", "--noconfirm", "--name", APP_NAME,
+                    "--hidden-import", "pythoncom", "--hidden-import", "pywintypes",
+                    "--hidden-import", "win32com.client", "main.py")
 
 
 class BuildFailure(RuntimeError):
@@ -34,13 +43,13 @@ def show(message: str = "") -> None:
         log.write(message + "\n")
 
 
-def run(command: list[str], stage: str) -> None:
+def run(command: list[str], stage: str, *, env=None) -> None:
     """即時轉送子程序輸出，失敗時中止後續建置。"""
     show(f"COMMAND: {subprocess.list2cmdline(command)}")
     with LOG_PATH.open("a", encoding="utf-8") as log, subprocess.Popen(
         command,
         cwd=ROOT,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -107,48 +116,130 @@ def report_large_executable():
         show(f"無法讀取封裝清單：{exc}")
 
 
-def build(check_only: bool = False) -> None:
-    """依指定順序測試、打包、驗證，最後才發布 EXE。"""
+def installed_requirements(path):
+    """檢查目前平台需要的套件與其相依版本，回報不符合條件的項目。"""
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        from pip._vendor.packaging.requirements import Requirement
+
+    pending = [(Requirement(line), "") for raw in path.read_text(encoding="utf-8").splitlines()
+               if (line := raw.split("#", 1)[0].strip())]
+    versions, unmet, visited = {}, set(), set()
+    while pending:
+        requirement, extra = pending.pop()
+        if requirement.marker and not requirement.marker.evaluate({"extra": extra}):
+            continue
+        key = (str(requirement), extra)
+        if key in visited:
+            continue
+        visited.add(key)
+        try:
+            dist = metadata.distribution(requirement.name)
+        except metadata.PackageNotFoundError:
+            unmet.add(str(requirement))
+            continue
+        if dist.version not in requirement.specifier:
+            unmet.add(str(requirement))
+            continue
+        versions[dist.metadata["Name"].lower()] = dist.version
+        for item in dist.requires or ():
+            pending.extend((Requirement(item), name) for name in ("", *sorted(requirement.extras)))
+    return versions, sorted(unmet)
+
+
+def ensure_dependencies():
+    requirements = ROOT / "requirements.txt"
+    versions, unmet = installed_requirements(requirements)
+    if unmet:
+        show("需要安裝或更新 " + "、".join(unmet))
+        run([sys.executable, "-m", "pip", "install", "-r", str(requirements)], "套件安裝")
+        versions, unmet = installed_requirements(requirements)
+        if unmet:
+            raise BuildFailure("相依套件版本仍不符合需求 " + "、".join(unmet))
+    else:
+        show("已安裝套件符合需求，略過 pip install")
+    show("套件版本 " + "、".join(f"{name}={version}" for name, version in sorted(versions.items())))
+    return versions
+
+
+@contextmanager
+def timed_stage(title):
+    show(title)
+    start = perf_counter()
+    try:
+        yield
+    finally:
+        show(f"{title}　耗時 {perf_counter() - start:.2f} 秒")
+
+
+def prepare_packager(versions, *, full):
+    build_dir = ROOT / "build"
+    signature_file = build_dir / "environment.json"
+    signature = json.dumps({
+        "executable": str(Path(sys.executable).resolve()),
+        "prefix": sys.prefix, "python": sys.version,
+        "abi": sysconfig.get_config_var("SOABI"), "platform": platform.platform(),
+        "versions": versions, "options": PACKAGER_OPTIONS,
+        "requirements": (ROOT / "requirements.txt").read_text(encoding="utf-8"),
+    }, sort_keys=True)
+    if full:
+        remove_old_outputs()
+    elif not signature_file.is_file() or signature_file.read_text(encoding="utf-8") != signature:
+        show("建置環境或打包設定已變更，清除本專案快取")
+        remove_old_outputs()
+    else:
+        EXE_PATH.unlink(missing_ok=True)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    signature_file.write_text(signature, encoding="utf-8")
+    return {"PYINSTALLER_CONFIG_DIR": str(build_dir / "pyinstaller-cache")}
+
+
+def build(check_only: bool = False, *, full=False) -> None:
+    """兩種模式均測試、打包及驗證，最後才發布 EXE。"""
     LOG_PATH.write_text(
         f"Build started: {datetime.now():%Y-%m-%d %H:%M:%S}\n"
         f"Working directory: {ROOT}\n",
         encoding="utf-8",
     )
+    start = perf_counter()
+    try:
+        _build(check_only, full=full)
+    finally:
+        show(f"總建置耗時 {perf_counter() - start:.2f} 秒")
+
+
+def _build(check_only, *, full):
     python = sys.executable
-    show("[1/9] 檢查 Python...")
-    show(f"[成功] {sys.version.replace(os.linesep, ' ')}")
-    show("[2/9] 檢查 pip...")
-    run([python, "-m", "pip", "--version"], "pip 檢查")
-    show("[3/9] 安裝/確認必要套件...")
-    run([python, "-m", "pip", "install", "-r", "requirements.txt"], "套件安裝")
-    run([python, "-c", "import openpyxl, PyInstaller, tkinterdnd2; "
-         "print('openpyxl / PyInstaller / tkinterdnd2: PASS')"], "套件匯入")
-    if os.name == "nt":
-        run([python, "-c", "import pythoncom, pywintypes, win32com.client; print('pywin32: PASS')"],
-            "Excel COM 套件匯入")
-    show("[4/9] 執行自動測試...")
-    run([python, "-m", "unittest", "discover", "-v"], "自動測試")
-    show("[5/9] 執行 Python Self Test...")
-    run([python, "main.py", "--self-test"], "Python Self Test")
+    show("完整打包" if full else "快速打包")
+    with timed_stage("[1/7] 檢查 Python 與相依套件"):
+        show(sys.version.replace(os.linesep, " "))
+        versions = ensure_dependencies()
+        imports = "import tkinter, openpyxl, PyInstaller, tkinterdnd2"
+        if os.name == "nt":
+            imports += ", pythoncom, pywintypes, win32com.client"
+        run([python, "-c", imports], "套件匯入")
+    with timed_stage("[2/7] 執行自動測試"):
+        run([python, "-m", "unittest", "discover", "-v"], "自動測試")
+    with timed_stage("[3/7] 執行 Python Self Test"):
+        run([python, "main.py", "--self-test"], "Python Self Test")
     if check_only:
         show("CHECK ONLY: PASS")
         return
     if os.name != "nt":
         raise BuildFailure("PyInstaller Windows EXE 必須在 Windows 執行")
-    show("[6/9] 清除舊版 Build...")
-    remove_old_outputs()
-    show("[成功] 舊版輸出已清除")
-    show("[7/9] 建立 EXE...")
-    run([python, "-m", "PyInstaller", "--onefile", "--windowed", "--clean", "--noconfirm", "--name", APP_NAME,
-         "--hidden-import", "pythoncom", "--hidden-import", "pywintypes",
-         "--hidden-import", "win32com.client", "main.py"], "PyInstaller")
-    show("[8/9] 檢查 EXE...")
-    if not EXE_PATH.is_file() or EXE_PATH.stat().st_size == 0:
-        raise BuildFailure(f"找不到有效 EXE：{EXE_PATH}")
-    show(f"[成功] {EXE_PATH}")
-    show("[9/9] 執行 EXE Self Test...")
-    verify_executable()
-    publish_executable()
+    with timed_stage("[4/7] 準備本專案建置快取"):
+        environment = prepare_packager(versions, full=full)
+    with timed_stage("[5/7] 建立 EXE"):
+        clean = ["--clean"] if full else []
+        run([python, "-m", "PyInstaller", *clean, *PACKAGER_OPTIONS], "PyInstaller", env=environment)
+        if not EXE_PATH.is_file() or EXE_PATH.stat().st_size == 0:
+            raise BuildFailure(f"找不到有效 EXE：{EXE_PATH}")
+        show(f"[成功] {EXE_PATH}")
+    with timed_stage("[6/7] 執行 EXE Self Test"):
+        verify_executable()
+    with timed_stage("[7/7] 發布驗證結果"):
+        publish_executable()
     size_mb = RELEASE_PATH.stat().st_size / 1024 / 1024
     show("=" * 40)
     show("BUILD SUCCESS")
@@ -162,9 +253,10 @@ def build(check_only: bool = False) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check-only", action="store_true", help="只跑打包前檢查")
+    parser.add_argument("--full", action="store_true", help="清除本專案快取後完整打包")
     args = parser.parse_args()
     try:
-        build(args.check_only)
+        build(args.check_only, full=args.full)
         return 0
     except Exception as exc:
         show(f"[失敗] {exc}")

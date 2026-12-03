@@ -11,15 +11,16 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from config_manager import (
-    CONFIG_VERSION, get_app_dir, load_config, read_json, save_config,
+    CONFIG_VERSION, WRITE_MODE_LABELS, load_config, read_json, save_config,
     template_payload, validate_settings, validate_task_config, validate_name, write_json,
 )
 from conversion_tasks import DONE, FAILED, RUNNING, TaskSession, workbook_digest
+from excel_com import INSERT_RIGHT, file_version
 from excel_processor import check_extension, get_sheet_names, has_vba
 from file_drop import dropped_path, register_file_drop
 from preview_window import PreviewWindow, scroll_table, scroll_text
 from rule_manager import export_rules, import_rules
-from self_check import run_self_check
+from self_check import run_startup_check
 from source_preview import SourcePreview
 from user_help import HELP_TEXT
 from version import APP_NAME, APP_VERSION
@@ -69,9 +70,9 @@ class RuleDialog(tk.Toplevel):
 
 
 class MainWindow:
-    def __init__(self, root):
+    def __init__(self, root, config=None):
         self.root = root
-        self.config, _ = load_config()
+        self.config = load_config()[0] if config is None else config
         self.session = TaskSession()
         self.sheets = []
         self.events = queue.Queue()
@@ -101,6 +102,7 @@ class MainWindow:
                 value = UNKNOWN_LABELS[value]
             self.editor[key] = (tk.BooleanVar if isinstance(value, bool) else tk.StringVar)(root, value=value)
 
+        self._last_write_mode = self.editor["write_mode"].get()
         self._layout()
         self._refresh_rules()
         self._refresh_templates()
@@ -163,6 +165,13 @@ class MainWindow:
         ttk.Checkbutton(line, text="建立結果欄標題", variable=self.editor["create_header"]).pack(side="left")
         ttk.Entry(line, textvariable=self.editor["result_header"], width=16).pack(side="left", fill="x", expand=True, padx=4)
 
+        modes = ttk.Frame(source)
+        modes.grid(row=3, column=0, columnspan=3, sticky="w", pady=(5, 0))
+        ttk.Label(modes, text="結果寫入方式").pack(side="left", padx=(0, 5))
+        for value, label in WRITE_MODE_LABELS.items():
+            ttk.Radiobutton(modes, text=label, variable=self.editor["write_mode"], value=value,
+                            command=self._write_mode_selected).pack(side="left", padx=(0, 6))
+
         templates = self._section("B. 設定模板", 2)
         self.template_combo = ttk.Combobox(templates, textvariable=self.template_var, state="readonly", width=21)
         self.template_combo.pack(side="left", padx=(0, 6))
@@ -212,7 +221,8 @@ class MainWindow:
 
         frame, self.task_tree = scroll_table(self.task_tab, (
             ("order", "順序", 55), ("name", "任務名稱", 150), ("sheet", "工作表", 125),
-            ("start", "開始儲存格", 110), ("header", "結果欄標題", 170), ("status", "狀態", 145),
+            ("start", "開始儲存格", 110), ("mode", "寫入方式", 180),
+            ("header", "結果欄標題", 135), ("status", "狀態", 110),
         ), height=4)
         frame.pack(fill="both", expand=True)
         self.task_tree.bind("<Double-1>", lambda event: self._double(event, self.task_tree, self.edit_task))
@@ -289,8 +299,15 @@ class MainWindow:
         for key, variable in self.editor.items():
             value = settings[key]
             variable.set(UNKNOWN_LABELS[value] if key == "unknown_behavior" else value)
+        self._last_write_mode = settings["write_mode"]
         self._refresh_rules()
         self._settings_changed()
+
+    def _write_mode_selected(self):
+        mode = self.editor["write_mode"].get()
+        if mode != self._last_write_mode:
+            self.editor["create_header"].set(mode == INSERT_RIGHT)
+            self._last_write_mode = mode
 
     def _sync_string_inputs(self):
         for key, entry in self.delimiter_entries.items():
@@ -385,6 +402,7 @@ class MainWindow:
             digest, names = result
             self._close_previews()
             self.session.open(path, digest)
+            self.source_preview.clear_cache()
             self.sheets = names
             self.file_var.set(str(path))
             prior_sheet = self.sheet_var.get()
@@ -654,6 +672,7 @@ class MainWindow:
         for index, task in enumerate(self.session.tasks):
             self.task_tree.insert("", "end", iid=str(index), values=(
                 index + 1, task.name, task.sheet, task.settings["start_cell"],
+                WRITE_MODE_LABELS[task.settings["write_mode"]],
                 task.settings["result_header"] if task.settings["create_header"] else "（停用）", task.status,
             ))
         self._select(self.task_tree, prior)
@@ -904,15 +923,41 @@ class MainWindow:
         name = filedialog.asksaveasfilename(
             parent=self.root, defaultextension=suffix, filetypes=[("Excel 活頁簿", f"*{suffix}")],
             initialfile=f"{path.stem}_轉換完成_{datetime.now():%Y%m%d_%H%M%S}{suffix}",
+            confirmoverwrite=False,
         )
-        if name:
-            def exported(_result):
-                self.session.exported = True
-                self.status_var.set("Excel 輸出完成")
-                messagebox.showinfo("輸出成功", f"已儲存至\n{name}", parent=self.root)
+        if not name:
+            return
+        destination = Path(name)
+        if destination.resolve() == path.resolve() or (destination.exists() and path.samefile(destination)):
+            raise ValueError("輸出檔不可覆蓋原始 Excel")
+        expected = file_version(destination)
+        if expected is not None and not messagebox.askyesno(
+            "覆蓋既有檔案", f"輸出檔案已存在，確定覆蓋？\n{destination}", parent=self.root,
+        ):
+            return
 
-            self._background("正在檢查並輸出 Excel…",
-                             lambda progress: self.session.export(Path(name)), exported)
+        def exported(_result):
+            self.session.exported = True
+            self.status_var.set("Excel 輸出完成")
+            messagebox.showinfo("輸出成功", f"已儲存至\n{name}", parent=self.root)
+
+        def prepared(result):
+            plan, (replaced, affected) = result
+            warnings = []
+            if replaced:
+                warnings.append("以下儲存格的公式將被取代，例如 " + "、".join(replaced))
+            if affected:
+                warnings.append("以下公式的計算可能受影響，例如 " + "、".join(affected))
+            if warnings and not messagebox.askyesno(
+                "確認公式影響", "\n".join(warnings) + "\n是否繼續輸出？", parent=self.root,
+            ):
+                self.status_var.set("已取消輸出")
+                return
+            self._background("正在輸出 Excel…", lambda _: self.session.export(
+                destination, plan=plan, expected_destination=expected,
+            ), exported)
+
+        self._background("正在檢查寫入範圍及公式…", lambda _: self.session.prepare_export(), prepared)
 
     def _background(self, message, work, success, failure=None, display_progress=None):
         self.busy = True
@@ -986,23 +1031,35 @@ class MainWindow:
 
 
 def launch_with_splash() -> None:
-    """用 after 逐項呈現背景檢查結果，完成後才進主畫面。"""
-    root=tk.Tk();root.title("程式啟動檢查");root.geometry("520x380");root.resizable(False,False)
-    ttk.Label(root,text=APP_NAME,font=("Microsoft JhengHei",18,"bold")).pack(pady=(18,4));ttk.Label(root,text="系統檢查中…").pack()
-    box=tk.Text(root,height=12,width=58,state="disabled");box.pack(padx=15,pady=10);bar=ttk.Progressbar(root,maximum=9);bar.pack(fill="x",padx=25);events=queue.Queue()
-    def callback(item,count):events.put((item,count))
-    def worker():events.put(("finished",run_self_check(callback)))
-    def poll():
+    """用同一個 Tk 視窗呈現快速檢查並初始化主畫面。"""
+    root = tk.Tk()
+    root.title("程式啟動檢查")
+    root.geometry("420x140")
+    splash = ttk.Frame(root, padding=20)
+    splash.pack(fill="both", expand=True)
+    ttk.Label(splash, text=APP_NAME).pack()
+    status = ttk.Label(splash, text="正在啟動…")
+    status.pack(pady=8)
+    bar = ttk.Progressbar(splash, maximum=6)
+    bar.pack(fill="x")
+
+    def progress(item, count):
+        status.configure(text=f"{item['name']}　{item['message']}")
+        bar.configure(value=count)
+        root.update_idletasks()
+
+    def start():
         try:
-            while True:
-                item,count=events.get_nowait()
-                if item=="finished":
-                    if any(x["status"]=="FAIL" for x in count):
-                        messagebox.showerror("程式啟動檢查失敗", "\n".join(
-                            f"{check['name']}：{check['message']}" for check in count if check["status"] == "FAIL"),
-                            parent=root)
-                        ttk.Button(root,text="開啟錯誤紀錄資料夾",command=lambda:os.startfile(get_app_dir()/"logs")).pack();return
-                    root.destroy();main=tk.Tk();MainWindow(main);main.mainloop();return
-                symbol={"PASS":"✓","WARNING":"!","FAIL":"✕"}[item["status"]];box["state"]="normal";box.insert("end",f"[{symbol}] {item['name']}：{item['message']}\n");box.see("end");box["state"]="disabled";bar["value"]=count
-        except queue.Empty:root.after(60,poll)
-    threading.Thread(target=worker,daemon=True).start();root.after(60,poll);root.mainloop()
+            results, config = run_startup_check(progress)
+            failed = [item["message"] for item in results if item["status"] == "FAIL"]
+            if failed:
+                raise ValueError("\n".join(failed))
+            progress({"name": "GUI", "message": "正在初始化主畫面"}, 6)
+            splash.destroy()
+            MainWindow(root, config)
+        except Exception as exc:
+            messagebox.showerror("程式啟動檢查失敗", str(exc), parent=root)
+            root.destroy()
+
+    root.after_idle(start)
+    root.mainloop()

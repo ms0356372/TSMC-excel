@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from self_check import run_self_check, write_result_file
 
 
 def main() -> int:
@@ -15,16 +14,9 @@ def main() -> int:
     if args.check_drag_drop and not args.self_test:
         parser.error("--check-drag-drop 必須搭配 --self-test")
     if args.self_test:
-        results = run_self_check()
-        if args.check_drag_drop:
-            from file_drop import verify_file_drop
+        from self_check import run_self_check, write_result_file
 
-            try:
-                message = f"已註冊 TkDND {verify_file_drop()} 檔案拖放"
-            except Exception as exc:
-                results.append({"name": "Excel 拖放", "status": "FAIL", "message": str(exc)})
-            else:
-                results.append({"name": "Excel 拖放", "status": "PASS", "message": message})
+        results = run_self_check(check_drag_drop=args.check_drag_drop)
         failed = any(item["status"] == "FAIL" for item in results)
         lines=[f"[{x['status']}] {x['name']}: {x['message']}" for x in results]
         if args.result_file:

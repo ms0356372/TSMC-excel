@@ -6,14 +6,15 @@ import re
 import threading
 import tkinter as tk
 from bisect import bisect_right
+from collections import OrderedDict
 from tkinter import ttk
 
 from openpyxl import load_workbook
 from openpyxl.cell.read_only import ReadOnlyCell
 from openpyxl.utils import get_column_letter
-from openpyxl.worksheet._reader import WorkSheetParser
 
 from excel_processor import MAX_COLUMN, MAX_ROW
+from excel_reader import stored_rows
 
 
 def _cell_text(sheet, cell):
@@ -33,19 +34,14 @@ def _cell_text(sheet, cell):
 def sheet_batches(path, name, cancelled):
     """串流讀取實際存在的儲存格，避免展開大片空白區域。"""
     with path.open("rb") as stream:
-        book = load_workbook(stream, read_only=True, data_only=False)
+        book = load_workbook(stream, read_only=True, data_only=False, keep_links=False)
         try:
             sheet = book[name]
             rows, columns = sheet.max_row or 0, sheet.max_column or 0
             yield rows, columns, {}
-            # 使用 openpyxl 唯讀工作表所用的解析器，以稀疏列保留精確座標。
-            with sheet._get_source() as xml:
-                parser = WorkSheetParser(
-                    xml, sheet._shared_strings, epoch=book.epoch,
-                    date_formats=book._date_formats, timedelta_formats=book._timedelta_formats,
-                )
+            with stored_rows(sheet) as stored:
                 batch, size = {}, 0
-                for row, cells in parser.parse():
+                for row, cells in stored:
                     if cancelled.is_set():
                         return
                     rows = max(rows, row)
@@ -96,6 +92,8 @@ class SourcePreview(ttk.LabelFrame):
         self.menu.add_command(label="複製", command=self.copy_cell)
 
         self.data = {}
+        self._sheet_cache = OrderedDict()
+        self._sheet_key = None
         self.widths = {}
         self.rows, self.columns = 20, 12
         self.x = self.y = 0
@@ -114,9 +112,14 @@ class SourcePreview(ttk.LabelFrame):
             self.canvas.bind(sequence, self.mousewheel)
         self.bind("<Destroy>", self.destroy_preview)
 
+    def clear_cache(self):
+        self._sheet_cache.clear()
+
     def show_sheet(self, path, name, verify_source):
         self.stop_loading()
-        self.data.clear()
+        self.data = {}
+        self._sheet_key = (path, name)
+        cached = self._sheet_cache.get(self._sheet_key)
         self.widths.clear()
         self.rows, self.columns = 20, 12
         self.x = self.y = 0
@@ -138,8 +141,11 @@ class SourcePreview(ttk.LabelFrame):
         def worker():
             try:
                 verify_source()
-                for rows, cols, data in sheet_batches(path, name, cancelled):
-                    publish("batch", (rows, cols, data))
+                if cached is not None:
+                    publish("batch", cached)
+                else:
+                    for rows, cols, data in sheet_batches(path, name, cancelled):
+                        publish("batch", (rows, cols, data))
                 if not cancelled.is_set():
                     verify_source()
                     publish("done", name)
@@ -178,8 +184,14 @@ class SourcePreview(ttk.LabelFrame):
             else:
                 self.request = None
                 if kind == "done":
+                    if len(self.data) <= 20000 and sum(map(len, self.data.values())) <= 100000:
+                        self._sheet_cache[self._sheet_key] = (self.rows, self.columns, self.data)
+                        self._sheet_cache.move_to_end(self._sheet_key)
+                        if len(self._sheet_cache) > 2:
+                            self._sheet_cache.popitem(last=False)
                     self.caption.set(data)
                 else:
+                    self._sheet_cache.pop(self._sheet_key, None)
                     self.data.clear()
                     self.selection = None
                     self.caption.set(f"無法讀取原始資料：{data}")

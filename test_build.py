@@ -11,7 +11,7 @@ from unittest.mock import patch
 import build_windows
 from logger import get_logger
 from main import main
-from self_check import run_self_check
+from self_check import run_self_check, run_startup_check
 
 
 class BuildWorkflow(unittest.TestCase):
@@ -81,6 +81,82 @@ class BuildWorkflow(unittest.TestCase):
             finally:
                 logger.removeHandler(handler)
                 handler.close()
+
+    def test_quick_start_loads_config_once_without_full_checks(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"APPDATA": folder}), \
+                patch("self_check.ExcelApplication", side_effect=AssertionError("COM 不應啟動")), \
+                patch("self_check._check_excel", side_effect=AssertionError("不應建立測試活頁簿")), \
+                patch("self_check._check_transform", side_effect=AssertionError("不應執行轉換")), \
+                patch("self_check.load_config", return_value=({"name": "已載入設定"}, False)) as load:
+            results, config = run_startup_check()
+            self.assertEqual(config, {"name": "已載入設定"})
+            self.assertTrue(all(item["status"] == "PASS" for item in results))
+            load.assert_called_once_with()
+
+    def test_compatible_installed_dependencies_skip_pip(self):
+        with patch.object(build_windows, "show"), patch.object(build_windows, "run") as run, \
+                patch.object(build_windows, "installed_requirements", return_value=({"pyinstaller": "6.22"}, [])):
+            self.assertEqual(build_windows.ensure_dependencies(), {"pyinstaller": "6.22"})
+            run.assert_not_called()
+        with patch.object(build_windows, "show"), patch.object(build_windows, "run") as run, \
+                patch.object(build_windows, "installed_requirements", side_effect=[
+                    ({"openpyxl": "3.1"}, ["pyinstaller>=6"]), ({"pyinstaller": "6.22"}, []),
+                ]):
+            build_windows.ensure_dependencies()
+            self.assertEqual(run.call_args.args[0][1:5], ["-m", "pip", "install", "-r"])
+
+    def test_packager_keeps_current_cache_and_discards_incompatible_or_full_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            candidate, spec = root / "dist/app.exe", root / "app.spec"
+            (root / "requirements.txt").write_text("pyinstaller>=6", encoding="utf-8")
+            with patch.multiple(build_windows, ROOT=root, EXE_PATH=candidate, SPEC_PATH=spec), \
+                    patch.object(build_windows, "show"):
+                first = build_windows.prepare_packager({"pyinstaller": "6.1"}, full=False)
+                cache = Path(first["PYINSTALLER_CONFIG_DIR"])
+                cache.mkdir()
+                (cache / "reuse").touch()
+                spec.touch()
+                candidate.parent.mkdir()
+                candidate.write_bytes(b"old")
+                build_windows.prepare_packager({"pyinstaller": "6.1"}, full=False)
+                self.assertTrue((cache / "reuse").is_file() and spec.is_file())
+                self.assertFalse(candidate.exists())
+                build_windows.prepare_packager({"pyinstaller": "6.2"}, full=False)
+                self.assertFalse(cache.exists())
+                cache.mkdir()
+                build_windows.prepare_packager({"pyinstaller": "6.2"}, full=True)
+                self.assertFalse(cache.exists())
+
+    def test_both_build_modes_test_fresh_candidate_before_publish(self):
+        for full in (False, True):
+            with self.subTest(full=full), tempfile.TemporaryDirectory() as folder:
+                candidate = Path(folder) / "app.exe"
+                candidate.write_bytes(b"old")
+                stages = []
+
+                def prepare(_versions, *, full):
+                    stages.append("prepare")
+                    candidate.unlink()
+                    return {"PYINSTALLER_CONFIG_DIR": folder}
+
+                def run(command, stage, **_options):
+                    stages.append(stage)
+                    if stage == "PyInstaller":
+                        self.assertEqual("--clean" in command, full)
+                        self.assertFalse(candidate.exists())
+                        candidate.write_bytes(b"new")
+
+                with patch.multiple(build_windows, EXE_PATH=candidate, RELEASE_PATH=candidate,
+                                    os=SimpleNamespace(name="nt", linesep="\n")), \
+                        patch.object(build_windows, "show"), patch.object(build_windows, "run", run), \
+                        patch.object(build_windows, "ensure_dependencies", return_value={}), \
+                        patch.object(build_windows, "prepare_packager", prepare), \
+                        patch.object(build_windows, "verify_executable", side_effect=lambda: stages.append("verify")), \
+                        patch.object(build_windows, "publish_executable", side_effect=lambda: stages.append("publish")):
+                    build_windows._build(False, full=full)
+                self.assertEqual(stages, ["套件匯入", "自動測試", "Python Self Test", "prepare",
+                                          "PyInstaller", "verify", "publish"])
 
     def test_build_streams_chinese_child_stdout_and_stderr_as_utf8(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"PYTHONIOENCODING": "cp950"}):

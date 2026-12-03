@@ -9,16 +9,18 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from excel_com import INSERT_RIGHT, REPLACE_SOURCE
 from excel_processor import parse_start_cell, validate_excel_text
 from rule_manager import validate_rules
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
+WRITE_MODE_LABELS = {INSERT_RIGHT: "在來源欄位右側新增一欄", REPLACE_SOURCE: "取代原本欄位"}
 DEFAULT_SETTINGS = {
     "start_cell": "E4", "input_delimiter": ";", "output_delimiter": ";",
     "input_enabled": True, "output_enabled": True,
     "append_enabled": False, "append_text": "",
     "remove_duplicates": True, "unknown_behavior": "keep",
-    "result_header": "特殊作業轉換", "create_header": True,
+    "result_header": "特殊作業轉換", "create_header": True, "write_mode": INSERT_RIGHT,
     "rules": [{"source": "99", "target": "一般"}, {"source": "02", "target": "噪音"},
               {"source": "03", "target": "游離輻射"}],
 }
@@ -59,6 +61,10 @@ def validate_settings(data, *, validate_input=True):
     if not isinstance(data, dict):
         raise ValueError("轉換設定必須是物件")
     settings = {key: deepcopy(data.get(key, default)) for key, default in DEFAULT_SETTINGS.items()}
+    if settings["write_mode"] not in (INSERT_RIGHT, REPLACE_SOURCE):
+        raise ValueError("結果寫入方式無效")
+    if settings["write_mode"] == REPLACE_SOURCE and "create_header" not in data:
+        settings["create_header"] = False
     for key in ("start_cell", "input_delimiter", "output_delimiter", "result_header", "append_text"):
         if not isinstance(settings[key], str):
             raise ValueError("欄位、分隔符、欄標題及附加字串必須為文字")

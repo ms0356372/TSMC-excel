@@ -10,7 +10,7 @@ from zipfile import ZipFile
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 
-from config_manager import DEFAULT_SETTINGS, load_config, save_config, template_payload
+from config_manager import DEFAULT_SETTINGS, INSERT_RIGHT, REPLACE_SOURCE, load_config, save_config, template_payload
 from conversion_tasks import DONE, PENDING, STALE, TaskSession, workbook_digest
 from excel_processor import get_sheet_names, scan_excel, transform_cell
 from test_excel_com_support import simulated_excel
@@ -162,12 +162,32 @@ class WorkbookWorkflow(unittest.TestCase):
         start = time.monotonic()
         scan = scan_excel(self.source, "大量資料", "A1", **{
             key: value for key, value in settings().items()
-            if key not in ("start_cell", "result_header", "create_header")
+            if key not in ("start_cell", "result_header", "create_header", "write_mode")
         })
         self.assertLess(time.monotonic() - start, 10)
         self.assertEqual((scan.total, scan.blank, len(scan.entries)), (12000, 0, 2))
         self.assertEqual([len(entry.rows) for entry in scan.entries], [6000, 6000])
         self.assertEqual(scan.entries[1].rows[-1], 12000)
+
+    def test_preview_scan_is_reused_and_source_changes_invalidate(self):
+        book = Workbook()
+        sheet = book.active
+        sheet["A2"] = "99"
+        book.create_sheet("第二頁")["A2"] = "03"
+        book.save(self.source)
+        session = self.open_session()
+        options = settings(start_cell="A2")
+        first = session.scan(sheet.title, options)
+        self.assertIs(first, session.scan(sheet.title, {**options, "write_mode": REPLACE_SOURCE}))
+        self.assertIsNot(first, session.scan("第二頁", options))
+        self.assertIsNot(first, session.scan(sheet.title, {**options, "append_enabled": True, "append_text": "X"}))
+        sheet["A2"] = "02"
+        book.save(self.source)
+        book.close()
+        with self.assertRaisesRegex(ValueError, "原始 Excel 已變更"):
+            session.scan(sheet.title, options)
+        session.open(self.source, workbook_digest(self.source))
+        self.assertEqual(session.scan(sheet.title, options).entries[0].raw, "02")
 
     def test_right_to_left_same_column_other_sheet_and_styles(self):
         book = Workbook()
@@ -312,6 +332,7 @@ class ConfigurationWorkflow(unittest.TestCase):
             path.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
             config, repaired = load_config(path)
             self.assertFalse(repaired)
+            self.assertEqual(config["write_mode"], INSERT_RIGHT)
             self.assertTrue(config["input_enabled"] and config["output_enabled"])
             for key, value in original.items():
                 if key != "config_version":
@@ -320,13 +341,15 @@ class ConfigurationWorkflow(unittest.TestCase):
             self.assertEqual(len(backups), 1)
             self.assertEqual(json.loads(backups[0].read_text(encoding="utf-8")), original)
             first = template_payload("範本", settings(input_enabled=False))
-            second = template_payload("替代", settings(output_enabled=False, start_cell="AA10"))
+            second = template_payload("替代", settings(output_enabled=False, start_cell="AA10",
+                                                       write_mode=REPLACE_SOURCE, create_header=False))
             config["templates"] = {first["name"]: first["settings"], second["name"]: second["settings"]}
             config["active_template"] = second["name"]
             save_config(config, path)
             restored, _ = load_config(path)
             self.assertEqual(restored, config)
             self.assertFalse(restored["templates"]["替代"]["output_enabled"])
+            self.assertEqual(restored["templates"]["替代"]["write_mode"], REPLACE_SOURCE)
             self.assertEqual(len(list(Path(folder).glob("config_v1_backup_*"))), 1)
 
     def test_legacy_empty_output_delimiter_preserves_direct_concatenation(self):

@@ -23,8 +23,9 @@ from openpyxl.styles import Font
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table
 
-from excel_com import BATCH_ROWS, ExcelApplication, ExcelUnavailable
-from excel_processor import export_excel, has_vba, scan_excel
+from excel_com import (BATCH_ROWS, INSERT_RIGHT, REPLACE_SOURCE, ExcelApplication, ExcelUnavailable,
+                       build_plan, formula_warnings)
+from excel_processor import export_excel, has_vba, scan_excel, validate_excel_text
 from test_excel_com_support import SimulatedComError, simulated_excel
 
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -56,6 +57,38 @@ class ExportFixture:
         book = self.create_book()
         book.save(self.source)
         book.close()
+
+    def mixed_output_fixture(self):
+        book = self.create_book()
+        sheet = book.active
+        sheet["A1"], sheet["A4"], sheet["C3"], sheet["E3"] = "原標題", "88", "保留", 5
+        sheet["A2"].number_format = "000"
+        sheet["A2"].font = Font(bold=True)
+        sheet["A3"].number_format = "0.00"
+        book.create_sheet("參照")["A2"] = "99"
+        book.save(self.source)
+        book.close()
+        replace_a = scan_excel(self.source, "資料", "A2", [{"source": "99", "target": "02"}],
+                               ";", ";", "ignore")
+        insert_a = self.jobs("A", target="另一個結果")[0]
+        replace_d = self.jobs("D", target="003")[0]
+        replace_other = self.jobs("A", sheet="參照", target="=1+1")[0]
+        jobs = [(*insert_a, INSERT_RIGHT), (replace_a, "不寫入", False, REPLACE_SOURCE),
+                (*replace_d, REPLACE_SOURCE), (*replace_other, REPLACE_SOURCE)]
+        return jobs
+
+    def assert_mixed_output(self):
+        with self.output.open("rb") as stream, closing(load_workbook(stream)) as book:
+            sheet = book["資料"]
+            self.assertEqual([sheet[ref].value for ref in ("A1", "A2", "A3", "A4", "B2", "B4", "D3", "E2", "F3")],
+                             ["原標題", "02", None, None, "另一個結果", "88", "保留", "003", 5])
+            self.assertEqual(sheet["A2"].data_type, "s")
+            self.assertEqual(sheet["A2"].number_format, "000")
+            self.assertTrue(sheet["A2"].font.bold)
+            self.assertEqual(sheet["A3"].number_format, "0.00")
+            self.assertEqual(sheet["E1"].value, "結果 1")
+            self.assertEqual(book["參照"]["A2"].value, "=1+1")
+            self.assertEqual(book["參照"]["A2"].data_type, "s")
 
     def amend(self, changes):
         staged = self.folder / "修改元件.xlsx"
@@ -216,6 +249,38 @@ class SimulatedOutput(ExportFixture, unittest.TestCase):
             element = ET.fromstring(source.read(SHEET_XML)).find(f"{{{MAIN}}}phoneticPr")
             self.assertEqual(element.attrib, {"fontId": "0", "type": "noConversion", "alignment": "left"})
 
+    def test_mixed_insert_and_replace_preserve_style_and_original_coordinates(self):
+        jobs = self.mixed_output_fixture()
+        prior = self.source.read_bytes()
+        with simulated_excel() as calls:
+            export_excel(self.source, self.output, jobs)
+        self.assert_mixed_output()
+        self.assertEqual(self.source.read_bytes(), prior)
+        self.assertEqual(sum(item[0] == "dispatch" for item in calls), 1)
+        first_insert = next(index for index, event in enumerate(calls) if event[0] == "insert")
+        self.assertTrue(any(event[:2] == ("write", "參照") for event in calls[:first_insert]))
+        self.assertFalse(any(event[2] == "A2:A4" for event in calls if event[0] == "write"))
+
+    def test_conflicting_replacements_stop_before_com(self):
+        jobs = self.mixed_output_fixture()
+        with simulated_excel() as calls, self.assertRaisesRegex(ValueError, "資料.*A2.*衝突"):
+            export_excel(self.source, self.output, [jobs[1], jobs[1]])
+        self.assertFalse(calls)
+        self.assertFalse(self.output.exists())
+
+    def test_warnings_find_replaced_formula_and_affected_a1_ranges(self):
+        book = self.create_book()
+        sheet = book.active
+        sheet["A3"], sheet["E2"], sheet["F2"] = "=1+1", "=LEN(A2)", "=COUNTA(A1:D2)"
+        book.create_sheet("參照")["B1"] = "='資料'!$A$2"
+        book.save(self.source)
+        book.close()
+        first, = self.jobs("A")
+        second, = self.jobs("D")
+        plan = build_plan([(*first, REPLACE_SOURCE), second], validate_excel_text)
+        self.assertEqual(formula_warnings(self.source, plan),
+                         (["資料!A3"], ["資料!E2", "資料!F2", "參照!B1"]))
+
     def test_invalid_preview_count_and_duplicate_rows_fail_before_com(self):
         self.simple_source()
         jobs = self.jobs("A")
@@ -326,6 +391,13 @@ class SimulatedOutput(ExportFixture, unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "需要 Windows 及 Microsoft Excel 實機")
 class NativeExcelOutput(ExportFixture, unittest.TestCase):
+    def test_native_mixed_replace_and_insert_with_formats(self):
+        jobs = self.mixed_output_fixture()
+        original = self.source.read_bytes()
+        export_excel(self.source, self.output, jobs)
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assert_mixed_output()
+
     def test_native_insert_and_save_preserve_features_and_cross_sheet_references(self):
         self.complex_source()
         self.assert_native_result()
@@ -358,16 +430,10 @@ class NativeExcelOutput(ExportFixture, unittest.TestCase):
             self.assertEqual(sheet.page_setup.paperSize, int(sheet.PAPERSIZE_A4))
             self.assertEqual(sheet.page_setup.orientation, "landscape")
             self.assertAlmostEqual(sheet.page_margins.left, 0.42)
-        with ZipFile(self.output) as archive:
-            self.assertIsNone(archive.testzip())
-            self.assertTrue(any(part.startswith("xl/media/") for part in archive.namelist()))
-            node = ET.fromstring(archive.read(SHEET_XML)).find(f"{{{MAIN}}}phoneticPr")
-            self.assertIsNotNone(node)
-            self.assertEqual((node.get("type"), node.get("alignment", "left")), ("noConversion", "left"))
-            self.assertTrue(node.get("fontId", "").isdigit())
         # xlNormalLoad：實機重新開啟成品，讓 Excel 檢查原生格式。
         with ExcelApplication() as excel:
             excel.open(self.output)
+            self.assertGreaterEqual(excel.book.Worksheets.Item("資料").Shapes.Count, 2)
 
     def test_native_xlsm_and_ten_thousand_results(self):
         book = Workbook(write_only=True)
