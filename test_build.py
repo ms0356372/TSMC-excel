@@ -1,6 +1,9 @@
 """打包檢查與發佈流程的跨平台測試。"""
 import io
 import logging
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +18,67 @@ from self_check import run_self_check, run_startup_check
 
 
 class BuildWorkflow(unittest.TestCase):
+    def test_batch_launcher_is_ascii_crlf_and_calls_interactive_entry(self):
+        contents = (build_windows.ROOT / "build_exe.bat").read_bytes()
+        source = contents.decode("ascii")
+        self.assertTrue(source.endswith("\r\n"))
+        self.assertNotRegex(source.replace("\r\n", ""), r"[\r\n]")
+        self.assertIn("build_windows.py --interactive", source)
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows CMD")
+    def test_batch_launcher_changes_directory_and_returns_python_exit_code(self):
+        with tempfile.TemporaryDirectory(prefix="build launcher ") as folder:
+            parent = Path(folder)
+            project = parent / "project"
+            project.mkdir()
+            shutil.copyfile(build_windows.ROOT / "build_exe.bat", project / "build_exe.bat")
+            (project / "build_windows.py").write_text(
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "assert sys.argv[1:] == ['--interactive']\n"
+                "assert Path.cwd() == Path(__file__).resolve().parent\n"
+                "Path('called.txt').touch()\n"
+                "sys.exit(int(os.environ['TSMC_TEST_BUILD_EXIT']))\n",
+                encoding="ascii",
+            )
+            for code in (0, 7):
+                with self.subTest(code=code):
+                    called = project / "called.txt"
+                    called.unlink(missing_ok=True)
+                    process = subprocess.run(
+                        [os.environ["COMSPEC"], "/d", "/c", r"project\build_exe.bat"],
+                        cwd=parent, input=b"\r\n", capture_output=True, timeout=20,
+                        env={**os.environ, "TSMC_TEST_BUILD_EXIT": str(code)},
+                    )
+                    self.assertEqual(process.returncode, code, process.stdout + process.stderr)
+                    self.assertTrue(called.is_file())
+
+    def test_interactive_build_menu_dispatches_selected_mode(self):
+        for entries, full in (([""], False), (["1"], False), (["?", "2"], True),
+                              (["0"], None), ([EOFError()], None)):
+            with self.subTest(entries=entries), patch.object(sys, "argv", ["build_windows.py", "--interactive"]), \
+                    patch("builtins.input", side_effect=entries), patch.object(sys, "stdout", io.StringIO()) as output, \
+                    patch.object(build_windows, "build") as build:
+                self.assertEqual(build_windows.main(), 0)
+                self.assertIn("快速打包（預設）", output.getvalue())
+                self.assertIn("完整打包", output.getvalue())
+                self.assertIn("離開", output.getvalue())
+                if full is None:
+                    build.assert_not_called()
+                else:
+                    build.assert_called_once_with(False, full=full)
+
+    def test_python_cli_flags_keep_noninteractive_builds(self):
+        for flags, check_only, full in (([], False, False), (["--full"], False, True),
+                                        (["--check-only"], True, False),
+                                        (["--full", "--check-only"], True, True),
+                                        (["--interactive", "--check-only"], True, False)):
+            with self.subTest(flags=flags), patch.object(sys, "argv", ["build_windows.py", *flags]), \
+                    patch("builtins.input", side_effect=AssertionError("Unexpected menu")), \
+                    patch.object(build_windows, "build") as build:
+                self.assertEqual(build_windows.main(), 0)
+                build.assert_called_once_with(check_only, full=full)
+
     def test_windowed_python_self_test_writes_result_without_stdout(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"APPDATA": folder}):
             result = Path(folder) / "result.txt"

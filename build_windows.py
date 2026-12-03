@@ -250,13 +250,32 @@ def _build(check_only, *, full):
         report_large_executable()
 
 
+def choose_build_mode() -> str:
+    print("[1] 快速打包（預設）\n[2] 完整打包\n[0] 離開")
+    while True:
+        try:
+            choice = input("請選擇 [1]：").strip() or "1"
+        except EOFError:
+            return "0"
+        if choice in ("0", "1", "2"):
+            return choice
+        print("請輸入 1、2 或 0。")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check-only", action="store_true", help="只跑打包前檢查")
     parser.add_argument("--full", action="store_true", help="清除本專案快取後完整打包")
+    parser.add_argument("--interactive", action="store_true", help="顯示互動選單（未指定其他模式時）")
     args = parser.parse_args()
     try:
-        build(args.check_only, full=args.full)
+        full = args.full
+        if args.interactive and not (args.full or args.check_only):
+            choice = choose_build_mode()
+            if choice == "0":
+                return 0
+            full = choice == "2"
+        build(args.check_only, full=full)
         return 0
     except Exception as exc:
         show(f"[失敗] {exc}")
