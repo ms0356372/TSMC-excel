@@ -37,16 +37,16 @@ def show(message: str = "") -> None:
 def run(command: list[str], stage: str) -> None:
     """即時轉送子程序輸出，失敗時中止後續建置。"""
     show(f"COMMAND: {subprocess.list2cmdline(command)}")
-    with LOG_PATH.open("a", encoding="utf-8") as log:
-        process = subprocess.Popen(
-            command,
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+    with LOG_PATH.open("a", encoding="utf-8") as log, subprocess.Popen(
+        command,
+        cwd=ROOT,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ) as process:
         assert process.stdout is not None
         for line in process.stdout:
             print(line, end="", flush=True)
