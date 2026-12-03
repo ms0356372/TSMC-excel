@@ -10,16 +10,16 @@ echo ========================================
 echo.
 
 set "PYTHON_CMD="
-where py >nul 2>nul
+py -3 --version >nul 2>nul
 if not errorlevel 1 set "PYTHON_CMD=py -3"
 if not defined PYTHON_CMD (
-    where python >nul 2>nul
+    python --version >nul 2>nul
     if not errorlevel 1 set "PYTHON_CMD=python"
 )
 
 if not defined PYTHON_CMD (
-    echo [FAILED] Python was not found.
-    echo Please install Python 3.13 or a compatible version.
+    echo [FAILED] Python was not found. Please install Python 3.13 or a compatible version.
+    >>"build_log.txt" echo [%DATE% %TIME%] [FAILED] Python was not found.
     echo.
     pause
     exit /b 1

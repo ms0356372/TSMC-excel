@@ -1,6 +1,7 @@
 """程式入口；支援無 GUI 的 --self-test。"""
 from __future__ import annotations
 import argparse
+import sys
 from pathlib import Path
 from self_check import run_self_check, write_result_file
 
@@ -10,8 +11,12 @@ def main() -> int:
     if args.self_test:
         results=run_self_check();failed=any(x["status"]=="FAIL" for x in results)
         lines=[f"[{x['status']}] {x['name']}: {x['message']}" for x in results]
-        print("SELF TEST\n"+"\n".join(lines)+f"\nRESULT: {'FAIL' if failed else 'PASS'}\n{len(results)-sum(x['status']=='FAIL' for x in results)} / {len(results)} checks passed")
-        if args.result_file:write_result_file(args.result_file,results)
+        if args.result_file:
+            write_result_file(args.result_file, results)
+        if sys.stdout is not None:
+            passed = sum(item["status"] != "FAIL" for item in results)
+            print("SELF TEST\n" + "\n".join(lines)
+                  + f"\nRESULT: {'FAIL' if failed else 'PASS'}\n{passed} / {len(results)} checks passed")
         return int(failed)
     from gui import launch_with_splash
     launch_with_splash();return 0

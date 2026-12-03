@@ -1,58 +1,63 @@
-# Excel整理分析工具
+# Excel 整理分析工具 V1.1.0
 
-Python 3.13 相容的繁體中文 Windows 桌面程式，以 tkinter/ttk 與 openpyxl 完成「匯入 Excel → 設定有序規則 → 預覽 → 插入結果欄 → 另存 Excel」。不使用 pandas，也不需要 Microsoft Excel。
+使用 Python、Tkinter／ttk 與 openpyxl 的繁體中文桌面工具。可從同一份 Excel 建立多筆轉換任務、檢查每筆資料的辨識過程，再統一另存活頁簿。支援 `.xlsx` 與 `.xlsm`。執行轉換不需要 Microsoft Excel。
 
-## 使用方式
+## 安裝與啟動
+
+使用 Python 3.13 或相容版本。桌面模式需要可用的 Tkinter 與圖形顯示環境。
 
 ```bash
 python -m pip install -r requirements.txt
 python main.py
 ```
 
-選擇 `.xlsx`/`.xlsm`、工作表及開始儲存格，調整規則後可先預覽。正式轉換會在來源欄右側**插入**新欄，其他欄右移，絕不允許覆蓋來源檔；`.xlsm` 以 `keep_vba=True` 載入並維持副檔名。
+## 操作流程
 
-## 設定與記錄
+1. **匯入 Excel**，選擇工作表及開始儲存格。例如 `E4` 會從原始 E 欄第 4 列向下掃描。勾選建立標題時，標題放在開始列上一列。
+2. **設定字串與規則**。新增或雙擊修改規則時可一次填寫原始值與轉換值。規則順序就是輸出順序，可用 JSON 匯入或匯出。模板可儲存常用欄位、字串及規則設定。
+3. **預覽**。程式掃描整欄的有效範圍，依原始內容分組並統計空白、正常、未知及失敗筆數。可搜尋、篩選、排序及雙擊查看辨識步驟與所有來源位置。規則或設定變更後，按「重新預覽」。
+4. **加入任務**。每筆任務獨立保存工作表、原始座標及轉換設定。雙擊可修改；修改已執行的任務後應重新轉換。任務配置可存取 JSON，載入時會重新驗證工作表與座標。
+5. **執行任務並輸出**。執行目前或所有待處理任務會將結果暫存在記憶體。全部成功後，再按「輸出 Excel」另存。結果欄插在各原始來源欄右側，同一來源欄按任務順序排列。
 
-設定位於 `%APPDATA%\ExcelTransformTool\config.json`，記錄位於其 `logs` 子資料夾。非 Windows 平台測試時使用 `~/.config/ExcelTransformTool`。設定損壞會先改名為含時間戳的 `config_corrupted_*.json`，再建立預設設定。
+主畫面的「？使用說明」包含完整流程與範例。
+
+### 字串設定範例
+
+以 `99 → 一般`、`02 → 噪音`、`03 → 游離輻射` 為順序，原始內容為 `99;03;02;99`，移除重複項目已啟用。
+
+| 輸入分隔符 | 輸出分隔符 | 結果 |
+|---|---|---|
+| 啟用 `;` | 啟用 `,` | 一般,噪音,游離輻射 |
+| 停用 | 啟用 `,` | 一般,噪音,游離輻射 |
+| 啟用 `;` | 停用 | 一般噪音游離輻射 |
+| 停用 | 停用 | 一般噪音游離輻射 |
+
+停用輸入分隔符時，會在原始字串由左至右搜尋，同一位置優先匹配最長規則。僅有 `02` 時，`102` 會得到 `噪音,1`；選擇忽略未知時得到 `噪音`。加入 `102 → 特殊檢查` 後，結果為 `特殊檢查`。預覽仍會標示被忽略的未知字串。
+
+### 資料與格式保護
+
+- 原始 Excel 以唯讀方式掃描，輸出另存新檔。會保留一般儲存格樣式及欄寬。輸出檢查失敗時，既有輸出檔可繼續使用。
+- 含公式、合併儲存格、Excel 表格、篩選、定義名稱、凍結窗格、圖表等無法安全更新參照的結構時，程式會阻止輸出並顯示原因。
+- `.xlsm` 以 `keep_vba=True` 另存並保留巨集封裝。程式會提醒確認巨集中寫死的欄位位置。含無法保留的相關組件時會阻止輸出。
+- 預覽分組只影響呈現；正式轉換會按儲存格位置寫出結果。Excel 原始資料、預覽及轉換暫存留在本次工作階段。
+
+## 設定檔
+
+Windows 使用 `%APPDATA%\ExcelTransformTool\config.json`，非 Windows 預設使用 `~/.config/ExcelTransformTool/config.json`。升級舊設定前會先備份，並保留原有規則與順序、分隔符內容和工作設定。舊版的分隔符預設遷移為啟用。損壞設定會備份後恢復為預設值。日誌位於同目錄的 `logs`。
 
 ## 測試
 
 ```bash
-python test_transform.py
+python -m unittest discover -v
 python main.py --self-test
 ```
 
-`test_transform.py` 包含 14 項字串及實際 Excel 插欄整合測試。Self Test 檢查版本、設定、openpyxl、排序、未知值、去重、寫入權限及中文 Excel 讀寫。
-
-如需需求文件中的人工驗證檔，請執行：
-
-```bash
-python generate_test_excel.py
-```
-
-這會在專案目錄產生 `test_input.xlsx`。Excel 活頁簿本身是 ZIP 格式的二進位檔，部分 PR 系統不支援二進位附件，因此 Git 僅保存可重現的產生器，產生的檔案已列入 `.gitignore`。
+測試涵蓋核心辨識、完整預覽、模板與舊設定、批次輸出及 Tkinter 操作。Linux 需要圖形顯示環境才能執行 Tkinter 測試。可執行 `python generate_test_excel.py` 產生人工驗證用活頁簿。本機產生的 `test_input.xlsx` 已加入 Git 忽略清單。
 
 ## Windows 單檔 EXE
 
-在 Windows 雙擊 `build_exe.bat`。腳本會檢查 Python/pip、安裝 requirements、執行單元測試與 Python Self Test、清理舊建置、以 `--onefile --windowed --clean` 打包、執行真正 EXE 的 Self Test，只有通過後才複製至：
+在 Windows 桌面雙擊 `build_exe.bat`。腳本會安裝或檢查相依套件、執行自動測試與 Python Self Test，以 `--onefile --windowed` 打包，再執行真正的 EXE Self Test，檢查其結束碼及本次結果檔。只有通過檢查的檔案才會放入：
 
-`release\Excel整理分析工具_v1.0.0.exe`
+`release\Excel整理分析工具_v1.1.0.exe`
 
-完整過程與 EXE 大小記錄在 `build_log.txt`。正常啟動 EXE 時會先即時顯示啟動檢查，再開啟主畫面。
-
-`build_exe.bat` 現在只負責可靠地尋找 `py -3` 或 `python`，實際建置由
-`build_windows.py` 執行。所有子程序輸出會同步顯示並寫入 Log；成功或失敗後
-BAT 都會停在 `pause`，不會再發生雙擊後視窗直接消失。舊 release 會先移除，
-只有新 EXE 的 Self Test 通過後才重新建立 release。若建置失敗，請開啟專案
-根目錄的 `build_log.txt` 查看明確的失敗階段。
-
-## 模組
-
-- `main.py`：GUI / `--self-test` 入口。
-- `gui.py`：啟動檢查、主畫面、預覽、背景轉換與進度。
-- `excel_processor.py`：字串演算法、唯讀預覽、Excel 插欄與樣式複製。
-- `config_manager.py`：APPDATA 設定及損壞修復。
-- `rule_manager.py`：有序規則驗證、JSON 匯入匯出。
-- `self_check.py`、`logger.py`、`version.py`：健康檢查、日誌、版本。
-- `generate_test_excel.py`：重建人工驗證用 `test_input.xlsx`，避免 PR 夾帶二進位檔。
-- `build_windows.py`：可記錄、可診斷的 Windows PyInstaller 建置與 EXE 驗證流程。
+腳本會顯示階段、輸出路徑及大小。超過 50 MiB 時會警告並提示檢查封裝內容。成功或失敗皆保留視窗與 `build_log.txt`，先前已驗證的正式版會保留。亦可執行 `python build_windows.py --check-only` 跑打包前檢查。
