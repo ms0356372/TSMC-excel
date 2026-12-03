@@ -358,3 +358,42 @@ class DesktopWorkflow(unittest.TestCase):
         self.assertEqual(preview.tree.item("0", "values")[1], "一般;噪音; ;MHQ ")
         values.copy(all_rows=True)
         self.assertEqual(clipboard_rows()[-1][1], " ;MHQ ")
+
+    def test_output_fallback_requires_confirmation_and_keeps_original_coordinates(self):
+        source = self.folder / "含公式.xlsx"
+        destination = self.folder / "右側結果.xlsx"
+        book = Workbook()
+        book.active["A2"] = "99"
+        book.active["C2"] = "=COUNTA(A2)"
+        book.save(source)
+        book.close()
+        original = source.read_bytes()
+        self.import_by_browse(source)
+        self.window.editor["start_cell"].set("A2")
+        with patch("gui.simpledialog.askstring", return_value="結果"):
+            self.window.add_task()
+        self.window.run_tasks(self.window.session.tasks)
+        self.wait_until(lambda: not self.window.busy)
+
+        with patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
+                patch("gui.messagebox.askyesno", return_value=False) as confirmation:
+            self.window.export()
+            self.wait_until(lambda: not self.window.busy)
+            confirmation.assert_called_once()
+            self.assertIn("C2", confirmation.call_args.args[1])
+        self.assertFalse(destination.exists())
+        self.assertTrue(self.window.session.has_unexported)
+
+        with patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
+                patch("gui.messagebox.askyesno", return_value=True) as confirmation, \
+                patch("gui.messagebox.showinfo"):
+            self.window.export()
+            self.wait_until(lambda: not self.window.busy)
+            confirmation.assert_called_once()
+        self.assertEqual(source.read_bytes(), original)
+        result = load_workbook(destination)
+        try:
+            self.assertEqual(result.active["C2"].value, "=COUNTA(A2)")
+            self.assertEqual(result.active["D2"].value, "一般")
+        finally:
+            result.close()
