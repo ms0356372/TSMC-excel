@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -203,8 +204,8 @@ def _verify_saved(path, plan, sheet_names, has_macros):
     )
     if saved_macros != has_macros or expected_type not in media_types:
         raise ValueError("暫存成品的活頁簿格式或 VBA 巨集與來源不符。")
-    book = load_workbook(path, read_only=True, data_only=False)
-    try:
+    # 直接管理檔案，避免驗證例外的 traceback 延長唯讀 XML 串流的生命週期。
+    with path.open("rb") as stream, closing(load_workbook(stream, read_only=True, data_only=False)) as book:
         if book.sheetnames != sheet_names:
             raise ValueError("暫存成品的工作表與來源不符。")
         for name, groups in plan.items():
@@ -213,18 +214,16 @@ def _verify_saved(path, plan, sheet_names, has_macros):
                 for result in results:
                     column = result.final_column
                     letter = get_column_letter(column)
-                    rows = sheet.iter_rows(min_row=result.first_row, max_row=result.last_row,
-                                           min_col=column, max_col=column)
                     verified = 0
-                    for row, (cell,) in enumerate(rows, result.first_row):
-                        expected = result.values.get(row)
-                        if cell.value != expected or (expected is not None and cell.data_type != "s"):
-                            raise ValueError(f"暫存成品中工作表「{name}」的 {letter}{row} 與轉換預覽不符。")
-                        verified += expected is not None
+                    with closing(sheet.iter_rows(min_row=result.first_row, max_row=result.last_row,
+                                                 min_col=column, max_col=column)) as rows:
+                        for row, (cell,) in enumerate(rows, result.first_row):
+                            expected = result.values.get(row)
+                            if cell.value != expected or (expected is not None and cell.data_type != "s"):
+                                raise ValueError(f"暫存成品中工作表「{name}」的 {letter}{row} 與轉換預覽不符。")
+                            verified += expected is not None
                     if verified != len(result.values):
                         raise ValueError(f"暫存成品中工作表「{name}」的 {letter} 欄缺少結果。")
-    finally:
-        book.close()
 
 
 def _version(path):
@@ -280,5 +279,11 @@ def publish_excel(source, destination, jobs, validate_text, verify_source=None):
             staged.rename(destination)
         else:
             os.link(staged, destination)
-    finally:
+    except BaseException as error:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            error.add_note(f"無法清除暫存 Excel 檔案 {staged}：{cleanup_error}")
+        raise
+    else:
         staged.unlink(missing_ok=True)
