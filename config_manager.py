@@ -12,10 +12,11 @@ from tempfile import NamedTemporaryFile
 from excel_processor import parse_start_cell, validate_excel_text
 from rule_manager import validate_rules
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 DEFAULT_SETTINGS = {
     "start_cell": "E4", "input_delimiter": ";", "output_delimiter": ";",
     "input_enabled": True, "output_enabled": True,
+    "append_enabled": False, "append_text": "",
     "remove_duplicates": True, "unknown_behavior": "keep",
     "result_header": "特殊作業轉換", "create_header": True,
     "rules": [{"source": "99", "target": "一般"}, {"source": "02", "target": "噪音"},
@@ -58,10 +59,10 @@ def validate_settings(data, *, validate_input=True):
     if not isinstance(data, dict):
         raise ValueError("轉換設定必須是物件")
     settings = {key: deepcopy(data.get(key, default)) for key, default in DEFAULT_SETTINGS.items()}
-    for key in ("start_cell", "input_delimiter", "output_delimiter", "result_header"):
+    for key in ("start_cell", "input_delimiter", "output_delimiter", "result_header", "append_text"):
         if not isinstance(settings[key], str):
-            raise ValueError("欄位、分隔符及欄標題必須為文字")
-    for key in ("input_enabled", "output_enabled", "remove_duplicates", "create_header"):
+            raise ValueError("欄位、分隔符、欄標題及附加字串必須為文字")
+    for key in ("input_enabled", "output_enabled", "remove_duplicates", "create_header", "append_enabled"):
         if type(settings[key]) is not bool:
             raise ValueError("勾選設定必須為布林值")
     if settings["unknown_behavior"] not in ("keep", "ignore"):
@@ -74,6 +75,10 @@ def validate_settings(data, *, validate_input=True):
                 raise ValueError(f"啟用的{name}分隔符不可空白")
         if settings["create_header"]:
             validate_excel_text(settings["result_header"])
+        if settings["append_enabled"]:
+            if not settings["append_text"]:
+                raise ValueError("統一附加字串不可空白")
+            validate_excel_text(settings["append_text"])
     settings["rules"] = validate_rules(settings["rules"])
     return settings
 
@@ -163,7 +168,7 @@ def load_config(path: Path | None = None) -> tuple[dict, bool]:
         save_config(DEFAULT_CONFIG, target)
         return deepcopy(DEFAULT_CONFIG), True
     if version < CONFIG_VERSION:
-        if merged["output_delimiter"] == "" and "output_enabled" not in raw:
+        if version == 1 and merged["output_delimiter"] == "" and "output_enabled" not in raw:
             # 舊版以空的輸出分隔符表示直接串接。
             merged["output_enabled"] = False
         backup = target.with_name(f"config_v{version}_backup_{datetime.now():%Y%m%d_%H%M%S_%f}.json")

@@ -1,4 +1,6 @@
 """有桌面時執行的 Tkinter 操作驗收。"""
+import csv
+import io
 import os
 import tempfile
 import time
@@ -123,7 +125,7 @@ class DesktopWorkflow(unittest.TestCase):
         preview = self.window.previews[None]
         self.wait_until(lambda: len(preview.tree.get_children()) == 2)
         self.assertIn("掃描 4 格", preview.summary.get())
-        self.assertEqual(preview.tree.item("0", "values"), ("102", "噪音,1", "2", "含未知字串"))
+        self.assertEqual(preview.tree.item("0", "values"), ("102", "噪音,1", "2", "含未知字串", "—"))
         self.assertTrue(preview.tree.bind("<Double-1>"))
         _, y, _, h = preview.tree.bbox("0")
         preview.open_detail(SimpleNamespace(y=y + h // 2))
@@ -142,7 +144,7 @@ class DesktopWorkflow(unittest.TestCase):
         self.wait_until(lambda: len(preview.tree.get_children()) == 2)
         preview.filter.set("待確認")
         self.wait_until(lambda: preview.tree.get_children() == ("0",))
-        self.assertEqual(preview.tree.item("0", "values"), ("102", "噪音", "2", "含未知字串"))
+        self.assertEqual(preview.tree.item("0", "values"), ("102", "噪音", "2", "含未知字串", "1"))
 
         with patch("gui.simpledialog.askstring", return_value="測試任務"):
             self.window.add_task()
@@ -157,10 +159,18 @@ class DesktopWorkflow(unittest.TestCase):
         self.assertEqual(task.status, STALE)
         self.window.run_tasks(self.window.session.tasks)
         self.wait_until(lambda: not self.window.busy)
-        with patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
+        with patch("gui.messagebox.askyesno", return_value=False) as confirm, \
+                patch("gui.filedialog.asksaveasfilename") as save_dialog:
+            self.window.export()
+            confirm.assert_called_once()
+            save_dialog.assert_not_called()
+            self.assertFalse(destination.exists())
+        with patch("gui.messagebox.askyesno", return_value=True) as confirm, \
+                patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
                 patch("gui.messagebox.showinfo"):
             self.window.export()
             self.wait_until(lambda: not self.window.busy)
+            confirm.assert_called_once()
         self.assertFalse(self.window.session.has_unexported)
         result = load_workbook(destination)
         try:
@@ -289,3 +299,62 @@ class DesktopWorkflow(unittest.TestCase):
         self.assertEqual(preview.coordinate.get(), "選取位置 A1")
         self.assertEqual(self.window.editor["start_cell"].get(), "E4")
         dialog.cancel()
+
+    def test_statistics_tabs_copy_sort_and_append_refresh(self):
+        source = self.folder / "統計.xlsx"
+        workbook = Workbook()
+        for row, raw in enumerate(("99;88;88;02", "99;88;88;02", "02", "03"), 4):
+            workbook.active.cell(row, 5, raw)
+        workbook.save(source)
+        workbook.close()
+        self.import_by_browse(source)
+        editor = self.window.editor
+        editor["unknown_behavior"].set("忽略未知代碼")
+        self.assertTrue(self.window.append_entry.instate(["disabled"]))
+        editor["append_enabled"].set(True)
+        editor["append_text"].set("噪音")
+        editor["append_enabled"].set(False)
+        self.assertTrue(self.window.append_entry.instate(["disabled"]))
+        self.assertEqual(self.window.append_entry.get(), "噪音")
+        editor["append_enabled"].set(True)
+        self.assertFalse(self.window.append_entry.instate(["disabled"]))
+        self.window.preview_current()
+        preview = self.window.previews[None]
+        self.wait_until(lambda: bool(preview.tree.get_children()))
+        self.assertEqual([preview.tabs.tab(tab, "text") for tab in preview.tabs.tabs()],
+                         ["轉換明細", "轉換值統計", "忽略內容統計"])
+        self.assertIn("ignored", preview.tree.cget("displaycolumns"))
+        self.assertIn("warning", preview.tree.item("0", "tags"))
+        preview.filter.set("含忽略內容")
+        self.wait_until(lambda: preview.tree.get_children() == ("0",))
+        self.assertEqual(preview.tree.item("0", "values")[-1], "88")
+        _, y, _, height = preview.tree.bbox("0")
+        preview.open_detail(SimpleNamespace(y=y + height // 2))
+        detail = next(widget for widget in descendants(preview.detail) if isinstance(widget, tk.Text))
+        self.assertIn("附加前結果\n一般;噪音", detail.get("1.0", "end"))
+        self.assertIn("附加字串\n噪音", detail.get("1.0", "end"))
+        preview.close_detail()
+
+        def clipboard_rows():
+            return list(csv.reader(io.StringIO(self.root.clipboard_get()), delimiter="\t"))
+
+        values = preview.value_table
+        values.sort(2)
+        values.sort(2)
+        values.tree.selection_set("0")
+        values.copy()
+        self.assertEqual(clipboard_rows(), [["02", "噪音", "3", "3", "75%"]])
+        values.copy(all_rows=True)
+        rows = clipboard_rows()
+        self.assertEqual(rows[0], ["原始值", "轉換值", "出現數量", "影響儲存格數", "占比"])
+        self.assertEqual(rows[-1], ["統一附加項目", "噪音", "4", "4", "100%"])
+        preview.ignored_table.copy(all_rows=True)
+        self.assertEqual(clipboard_rows(), [["忽略字串", "出現次數", "影響儲存格數"], ["88", "4", "2"]])
+        editor["append_text"].set(" ;MHQ ")
+        self.assertFalse(values.rows)
+        self.assertFalse(preview.ignored_table.rows)
+        self.window.refresh_preview(None, preview)
+        self.wait_until(lambda: preview.tree.get_children() == ("0",))
+        self.assertEqual(preview.tree.item("0", "values")[1], "一般;噪音; ;MHQ ")
+        values.copy(all_rows=True)
+        self.assertEqual(clipboard_rows()[-1][1], " ;MHQ ")

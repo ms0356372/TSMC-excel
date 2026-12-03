@@ -5,7 +5,7 @@ import os
 import re
 import tempfile
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +20,7 @@ MAX_COLUMN = 16384
 MAX_ROW = 1048576
 SEPARATORS = ";；,，"
 SEPARATOR_CHARACTERS = SEPARATORS + " \t\r\n"
+IGNORED = "已忽略"
 
 
 def normalize_value(value: object) -> str:
@@ -43,26 +44,35 @@ class Conversion:
     result: str
     steps: tuple[Recognition, ...]
     ordered: tuple[Recognition, ...]
+    before_append: str
+    appended: str = ""
 
     @property
     def unknown(self):
         return tuple(step.source for step in self.steps if not step.known)
 
+    @property
+    def ignored(self):
+        return tuple(step.source for step in self.steps if step.disposition == IGNORED)
+
 
 class Converter:
     def __init__(self, rules, input_delimiter, output_delimiter, sort_order,
                  keep_unknown=True, remove_duplicates=True, *,
-                 input_enabled=True, output_enabled=True):
+                 input_enabled=True, output_enabled=True, append_enabled=False, append_text=""):
         if input_enabled and not input_delimiter:
             raise ValueError("啟用的輸入分隔符不可空白")
         if output_enabled and not output_delimiter:
             raise ValueError("啟用的輸出分隔符不可空白")
+        if append_enabled and not append_text:
+            raise ValueError("統一附加字串不可空白")
         self.rules = rules
         self.input_delimiter = input_delimiter if input_enabled else None
         self.output_delimiter = output_delimiter if output_enabled else ""
         self.rank = {code: i for i, code in enumerate(sort_order)}
         self.keep_unknown = keep_unknown
         self.remove_duplicates = remove_duplicates
+        self.append_text = append_text if append_enabled else ""
         self.prefixes = defaultdict(list)
         if not input_enabled:
             for code in sorted(filter(None, rules), key=len, reverse=True):
@@ -115,11 +125,19 @@ class Converter:
                 yield part.strip()
 
     def convert(self, value):
+        text = normalize_value(value)
+        if not text:
+            return Conversion("", (), (), "")
+        if not self.rules and self.append_text:
+            # 單純附加時保留文字前後的空格與原有分隔符。
+            original = str(value)
+            return Conversion(original + self.output_delimiter + self.append_text, (), (),
+                              original, self.append_text)
         steps, ordered, seen = [], [], set()
-        for token, known in self._recognize(normalize_value(value)):
+        for token, known in self._recognize(text):
             disposition = ""
             if not known and not self.keep_unknown:
-                disposition = "已忽略"
+                disposition = IGNORED
             elif self.remove_duplicates and token in seen:
                 disposition = "重複，已移除"
             step = Recognition(token, self.rules[token] if known else token, known, disposition)
@@ -130,19 +148,23 @@ class Converter:
         ordered.sort(key=lambda step: (
             not step.known, self.rank.get(step.source, len(self.rank)) if step.known else 0
         ))
-        result = self.output_delimiter.join(step.target for step in ordered)
-        return Conversion(result, tuple(steps), tuple(ordered))
+        before_append = self.output_delimiter.join(step.target for step in ordered)
+        separator = self.output_delimiter if before_append and self.append_text else ""
+        return Conversion(before_append + separator + self.append_text, tuple(steps), tuple(ordered),
+                          before_append, self.append_text)
 
 
 def transform_cell(value: object, rules: dict[str, str], input_delimiter: str,
                    output_delimiter: str, sort_order: list[str], keep_unknown: bool = True,
                    remove_duplicates: bool = True, *,
-                   input_enabled: bool = True, output_enabled: bool | None = None) -> str:
+                   input_enabled: bool = True, output_enabled: bool | None = None,
+                   append_enabled: bool = False, append_text: str = "") -> str:
     # 舊呼叫可用空輸出分隔符指定直接串接。
     converter = Converter(
         rules, input_delimiter, output_delimiter, sort_order, keep_unknown, remove_duplicates,
         input_enabled=input_enabled,
         output_enabled=bool(output_delimiter) if output_enabled is None else output_enabled,
+        append_enabled=append_enabled, append_text=append_text,
     )
     return converter.convert(value).result
 
@@ -185,6 +207,8 @@ class PreviewEntry:
     def status(self):
         if self.error:
             return "轉換失敗"
+        if self.conversion.appended and self.conversion.before_append and not self.conversion.steps:
+            return "正常"
         if not any(step.known for step in self.conversion.steps):
             return "無符合規則"
         return "含未知字串" if self.conversion.unknown else "正常"
@@ -198,14 +222,68 @@ class Scan:
     entries: list[PreviewEntry]
     total: int
     blank: int
+    statistics: ConversionStatistics
 
     def count(self, status):
         return sum(len(entry.rows) for entry in self.entries if entry.status == status)
 
 
+@dataclass(frozen=True)
+class ItemCount:
+    text: str
+    occurrences: int
+    cells: int
+
+
+@dataclass(frozen=True)
+class ValueCount(ItemCount):
+    codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ConversionStatistics:
+    values: tuple[ValueCount, ...]
+    ignored: tuple[ItemCount, ...]
+    ignored_cells: int
+    appended: int
+
+
+def conversion_statistics(entries, mapping):
+    sources = defaultdict(list)
+    for source, target in mapping.items():
+        sources[target].append(source)
+    value_counts, value_cells = Counter(), Counter()
+    ignored_counts, ignored_cells = Counter(), Counter()
+    total_ignored_cells = appended = 0
+    for entry in entries:
+        conversion = entry.conversion
+        if conversion is None:
+            continue
+        cells = len(entry.rows)
+        ignored = Counter(conversion.ignored)
+        if ignored:
+            total_ignored_cells += cells
+        for text, occurrences in ignored.items():
+            ignored_counts[text] += occurrences * cells
+            ignored_cells[text] += cells
+        if entry.error:
+            continue
+        for text, occurrences in Counter(step.target for step in conversion.ordered if step.known).items():
+            value_counts[text] += occurrences * cells
+            value_cells[text] += cells
+        if conversion.appended:
+            appended += cells
+    return ConversionStatistics(
+        tuple(ValueCount(text, value_counts[text], value_cells[text], tuple(codes))
+              for text, codes in sources.items()),
+        tuple(ItemCount(text, count, ignored_cells[text]) for text, count in ignored_counts.items()),
+        total_ignored_cells, appended,
+    )
+
+
 def scan_excel(path, sheet_name, start_cell, rules, input_delimiter, output_delimiter,
                unknown_behavior="keep", remove_duplicates=True, *, input_enabled=True,
-               output_enabled=True, progress=None) -> Scan:
+               output_enabled=True, append_enabled=False, append_text="", progress=None) -> Scan:
     check_extension(path)
     column, start_row = parse_start_cell(start_cell)
     mapping = {rule["source"]: rule["target"] for rule in rules}
@@ -213,6 +291,7 @@ def scan_excel(path, sheet_name, start_cell, rules, input_delimiter, output_deli
         mapping, input_delimiter, output_delimiter, list(mapping),
         unknown_behavior == "keep", remove_duplicates,
         input_enabled=input_enabled, output_enabled=output_enabled,
+        append_enabled=append_enabled, append_text=append_text,
     )
     groups = {}
     total = blank = 0
@@ -252,17 +331,21 @@ def scan_excel(path, sheet_name, start_cell, rules, input_delimiter, output_deli
                 progress(total, max(estimate, total))
         if progress:
             progress(total, total)
-        return Scan(sheet_name, column, start_row, list(groups.values()), total, blank)
+        entries = list(groups.values())
+        return Scan(sheet_name, column, start_row, entries, total, blank,
+                    conversion_statistics(entries, mapping))
     finally:
         book.close()
 
 
 def preview_rows(path: Path, sheet_name: str, start_cell: str, rules: list[dict[str, str]],
                  input_delimiter: str, output_delimiter: str, unknown_behavior: str,
-                 remove_duplicates: bool, limit: int | None = None) -> list[tuple[int, object, str]]:
+                 remove_duplicates: bool, limit: int | None = None, *,
+                 append_enabled: bool = False, append_text: str = "") -> list[tuple[int, object, str]]:
     """相容原有逐列預覽入口，預設回傳完整範圍。"""
     scan = scan_excel(path, sheet_name, start_cell, rules, input_delimiter, output_delimiter,
-                      unknown_behavior, remove_duplicates, output_enabled=bool(output_delimiter))
+                      unknown_behavior, remove_duplicates, output_enabled=bool(output_delimiter),
+                      append_enabled=append_enabled, append_text=append_text)
     rows = {}
     stop = scan.start_row + (scan.total if limit is None else min(scan.total, limit))
     for entry in scan.entries:
@@ -436,11 +519,13 @@ def process_excel(source: Path, destination: Path, sheet_name: str, start_cell: 
                   rules: list[dict[str, str]], input_delimiter: str, output_delimiter: str,
                   unknown_behavior: str = "keep", remove_duplicates: bool = True,
                   result_header: str = "轉換結果", create_header: bool = True,
-                  progress=None, *, input_enabled=True, output_enabled=None) -> dict[str, int]:
+                  progress=None, *, input_enabled=True, output_enabled=None,
+                  append_enabled=False, append_text="") -> dict[str, int]:
     """相容既有單欄入口，使用相同的掃描與插欄流程。"""
     scan = scan_excel(source, sheet_name, start_cell, rules, input_delimiter, output_delimiter,
                       unknown_behavior, remove_duplicates, input_enabled=input_enabled,
                       output_enabled=bool(output_delimiter) if output_enabled is None else output_enabled,
+                      append_enabled=append_enabled, append_text=append_text,
                       progress=progress)
     export_excel(source, destination, [(scan, result_header, create_header)])
     unknown = {code for entry in scan.entries for code in entry.conversion.unknown}
