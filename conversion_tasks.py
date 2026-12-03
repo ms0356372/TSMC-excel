@@ -93,10 +93,10 @@ class TaskSession:
         self.verify_source()
         return scan
 
-    def export(self, destination, *, append=False):
+    def export(self, destination):
         if not self.tasks or any(task.status != DONE or task.result is None for task in self.tasks):
             raise ValueError("所有任務都須成功轉換後才能輸出")
         export_excel(self.path, destination, [
             (task.result, task.settings["result_header"], task.settings["create_header"])
             for task in self.tasks
-        ], verify_source=self.verify_source, append=append)
+        ], verify_source=self.verify_source)

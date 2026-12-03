@@ -367,7 +367,7 @@ def has_vba(path):
         return "xl/vbaProject.bin" in archive.namelist()
 
 
-def export_excel(source: Path, destination: Path, jobs, *, verify_source=None, append=False):
+def export_excel(source: Path, destination: Path, jobs, *, verify_source=None):
     """檢查 OOXML 後寫入結果欄，成功才原子替換目的檔。"""
     check_extension(source)
     check_extension(destination)
@@ -387,7 +387,7 @@ def export_excel(source: Path, destination: Path, jobs, *, verify_source=None, a
     try:
         with ZipFile(source) as original:
             package = WorkbookPackage(original, source, destination)
-            plans = package.plans(jobs, append)
+            plans = package.plans(jobs)
             changes = package.rewrite(plans, validate_excel_text)
             destination.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=destination.suffix,
@@ -414,13 +414,13 @@ def process_excel(source: Path, destination: Path, sheet_name: str, start_cell: 
                   unknown_behavior: str = "keep", remove_duplicates: bool = True,
                   result_header: str = "轉換結果", create_header: bool = True,
                   progress=None, *, input_enabled=True, output_enabled=None,
-                  append_enabled=False, append_text="", append=False) -> dict[str, int]:
+                  append_enabled=False, append_text="") -> dict[str, int]:
     """相容既有單欄入口，使用相同的掃描與插欄流程。"""
     scan = scan_excel(source, sheet_name, start_cell, rules, input_delimiter, output_delimiter,
                       unknown_behavior, remove_duplicates, input_enabled=input_enabled,
                       output_enabled=bool(output_delimiter) if output_enabled is None else output_enabled,
                       append_enabled=append_enabled, append_text=append_text,
                       progress=progress)
-    export_excel(source, destination, [(scan, result_header, create_header)], append=append)
+    export_excel(source, destination, [(scan, result_header, create_header)])
     unknown = {code for entry in scan.entries for code in entry.conversion.unknown}
     return {"processed": scan.total, "unknown": len(unknown)}

@@ -359,9 +359,9 @@ class DesktopWorkflow(unittest.TestCase):
         values.copy(all_rows=True)
         self.assertEqual(clipboard_rows()[-1][1], " ;MHQ ")
 
-    def test_output_fallback_requires_confirmation_and_keeps_original_coordinates(self):
+    def test_export_inserts_next_to_source_without_position_confirmation(self):
         source = self.folder / "含公式.xlsx"
-        destination = self.folder / "右側結果.xlsx"
+        destination = self.folder / "結果.xlsx"
         book = Workbook()
         book.active["A2"] = "99"
         book.active["C2"] = "=COUNTA(A2)"
@@ -376,24 +376,16 @@ class DesktopWorkflow(unittest.TestCase):
         self.wait_until(lambda: not self.window.busy)
 
         with patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
-                patch("gui.messagebox.askyesno", return_value=False) as confirmation:
+                patch("gui.messagebox.askyesno") as confirmation, \
+                patch("gui.messagebox.showerror") as error, patch("gui.messagebox.showinfo"):
             self.window.export()
             self.wait_until(lambda: not self.window.busy)
-            confirmation.assert_called_once()
-            self.assertIn("C2", confirmation.call_args.args[1])
-        self.assertFalse(destination.exists())
-        self.assertTrue(self.window.session.has_unexported)
-
-        with patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
-                patch("gui.messagebox.askyesno", return_value=True) as confirmation, \
-                patch("gui.messagebox.showinfo"):
-            self.window.export()
-            self.wait_until(lambda: not self.window.busy)
-            confirmation.assert_called_once()
+            confirmation.assert_not_called()
+            error.assert_not_called()
         self.assertEqual(source.read_bytes(), original)
         result = load_workbook(destination)
         try:
-            self.assertEqual(result.active["C2"].value, "=COUNTA(A2)")
-            self.assertEqual(result.active["D2"].value, "一般")
+            self.assertEqual(result.active["D2"].value, "=COUNTA(A2)")
+            self.assertEqual(result.active["B2"].value, "一般")
         finally:
             result.close()

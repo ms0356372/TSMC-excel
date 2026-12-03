@@ -1,6 +1,7 @@
 """以合成 OOXML 活頁簿驗證可保留的元件、相依關係及替代輸出。"""
 import base64
 import posixpath
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,11 +11,13 @@ from zipfile import ZipFile
 from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, Reference
 from openpyxl.comments import Comment
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
 from openpyxl.styles import Font
+from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table
 
-from excel_output import CHART, DRAWING, EXCEL_VML, MAIN, OFFICE, PACKAGE, InsertionBlocked, UnsafeWorkbook
+from excel_output import CHART, DRAWING, EXCEL_VML, MAIN, OFFICE, PACKAGE, PRINTER_TYPE, UnsafeWorkbook
 from excel_processor import export_excel, scan_excel
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgSLgAAAGUATE+xdLsAAAAAElFTkSuQmCC")
@@ -134,6 +137,15 @@ class OoxmlOutput(unittest.TestCase):
         sheet.merge_cells("G2:H2")
         sheet["G2"] = "合併"
         sheet.auto_filter.ref = "A1:C3"
+        sheet.auto_filter.add_filter_column(1, ["原始格式"])
+        sheet.print_area = "A1:M20"
+        sheet.print_title_cols = "D:E"
+        sheet.print_title_rows = "1:2"
+        sheet.conditional_formatting.add("D4:E6", FormulaRule(formula=['$D4<>""'], font=Font(bold=True)))
+        validation = DataValidation(type="list", formula1="$A$2:$A$4")
+        validation.add("E4:E6")
+        sheet.add_data_validation(validation)
+        book.create_sheet("另一頁")["A1"] = "='資料工作表'!$D$2"
         chart = BarChart()
         chart.add_data(Reference(sheet, min_col=5, min_row=1, max_row=2), titles_from_data=True)
         chart.anchor = TwoCellAnchor(_from=AnchorMarker(col=8, row=4), to=AnchorMarker(col=15, row=12))
@@ -172,71 +184,56 @@ class OoxmlOutput(unittest.TestCase):
         self.amend({"[Content_Types].xml": add_png_type, DRAWING_PART: add_png_drawing,
                     DRAWING_RELS: add_png_relationship, IMAGE_PART: lambda _: PNG})
 
-    def test_append_preserves_formula_merge_filter_table_picture_and_chart(self):
+    def test_insertion_preserves_and_updates_worksheet_dependencies(self):
         self.complex_fixture()
-        jobs = self.jobs("D", "A")
         original = self.source.read_bytes()
-        with self.assertRaisesRegex(InsertionBlocked, "資料工作表.*公式.*F2"):
-            export_excel(self.source, self.output, jobs)
-        self.assertFalse(self.output.exists())
-        export_excel(self.source, self.output, jobs, append=True)
+        export_excel(self.source, self.output, self.jobs("D", "A"))
         self.assertEqual(self.source.read_bytes(), original)
-        self.preserved_parts({"xl/worksheets/sheet1.xml"})
+        self.preserved_parts({"xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml", "xl/workbook.xml",
+                              "xl/tables/table1.xml", DRAWING_PART, "xl/charts/chart1.xml"})
         result = load_workbook(self.output)
         try:
             sheet = result["資料工作表"]
-            self.assertEqual(sheet["U2"].value, "噪音")
-            self.assertEqual(sheet["V2"].value, "一般")
-            self.assertIsNone(sheet["T2"].value)
-            self.assertEqual(sheet["F2"].value, "=SUM(E2:E3)+T2")
-            self.assertEqual(str(sheet.merged_cells), "G2:H2")
-            self.assertEqual(sheet.auto_filter.ref, "A1:C3")
-            self.assertEqual(sheet.tables["Table1"].ref, "D1:E2")
+            self.assertEqual(sheet["B2"].value, "一般")
+            self.assertEqual(sheet["F2"].value, "噪音")
+            self.assertEqual(sheet["H2"].value, "=SUM(G2:G3)+V2")
+            self.assertEqual(str(sheet.merged_cells), "I2:J2")
+            self.assertEqual(sheet.auto_filter.ref, "A1:D3")
+            self.assertEqual(sheet.auto_filter.filterColumn[0].colId, 2)
+            self.assertEqual(sheet.tables["Table1"].ref, "E1:G2")
+            self.assertEqual([column.name for column in sheet.tables["Table1"].tableColumns],
+                             ["代碼", "結果 1", "數量"])
+            self.assertEqual(sheet.tables["Table1"].autoFilter.ref, "E1:G2")
+            self.assertEqual(sheet.print_area, "'資料工作表'!$A$1:$O$20")
+            self.assertEqual((sheet.print_title_cols, sheet.print_title_rows), ("$E:$G", "$1:$2"))
+            rule, = sheet.conditional_formatting["E4:G6"]
+            self.assertEqual(rule.formula, ['$E4<>""'])
+            rule, = sheet.data_validations.dataValidation
+            self.assertEqual(str(rule.sqref), "G4:G6")
+            self.assertEqual(rule.formula1, "$A$2:$A$4")
+            self.assertEqual(result["另一頁"]["A1"].value, "='資料工作表'!$E$2")
             self.assertEqual(len(sheet._charts), 1)
         finally:
             result.close()
         with ZipFile(self.output) as archive:
             root = ET.fromstring(archive.read(DRAWING_PART))
-            self.assertEqual(len(root.findall(f".//{{{CHART}}}chart")), 1)
-            self.assertEqual(len(root.findall(f".//{{{DRAWING}}}pic")), 1)
+            anchors = root.findall(f"./{{{DRAWING}}}twoCellAnchor")
+            self.assertEqual([node.findtext(f"./{{{DRAWING}}}from/{{{DRAWING}}}col") for node in anchors],
+                             ["10", "16"])
+            chart = ET.fromstring(archive.read("xl/charts/chart1.xml"))
+            self.assertIn("'資料工作表'!$G$2", [item.text for item in chart.iter(f"{{{CHART}}}f")])
             self.assertEqual(archive.read(IMAGE_PART), PNG)
 
-    def test_issues_include_sheet_type_and_range(self):
-        for kind, ref, feature in (
-            ("合併儲存格", "C3:D3", lambda sheet: sheet.merge_cells("C3:D3")),
-            ("篩選", "A1:C3", lambda sheet: setattr(sheet.auto_filter, "ref", "A1:C3")),
-            ("公式", "C3", lambda sheet: sheet.cell(3, 3, "=A2")),
-            ("圖表", "C3:F7", self.add_chart),
-        ):
-            with self.subTest(kind=kind):
-                book, sheet = self.new_book()
-                feature(sheet)
-                book.save(self.source)
-                book.close()
-                with self.assertRaises(InsertionBlocked) as caught:
-                    export_excel(self.source, self.output, self.jobs("A"))
-                for field in (sheet.title, kind, ref, "插欄"):
-                    self.assertIn(field, str(caught.exception))
-
-    @staticmethod
-    def add_chart(sheet):
-        chart = BarChart()
-        chart.anchor = TwoCellAnchor(_from=AnchorMarker(col=2, row=2), to=AnchorMarker(col=5, row=6))
-        sheet.add_chart(chart)
-
-    def test_unknown_relationship_and_whole_row_formula_fail_safely(self):
+    def test_split_merge_and_unknown_relationship_fail_safely(self):
         book, sheet = self.new_book()
         sheet["B2"].hyperlink = "https://example.org"
-        sheet["F2"] = "=COUNTA(2:2)"
+        sheet.merge_cells("A3:C3")
         book.save(self.source)
         book.close()
         jobs = self.jobs("A")
         self.output.write_bytes(b"prior")
-        with self.assertRaises(UnsafeWorkbook) as caught:
+        with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*合併儲存格.*A3:C3"):
             export_excel(self.source, self.output, jobs)
-        self.assertNotIsInstance(caught.exception, InsertionBlocked)
-        self.assertIn("公式", str(caught.exception))
-        self.assertIn("沒有足夠", str(caught.exception))
         self.assertEqual(self.output.read_bytes(), b"prior")
 
         def add_unknown(data):
@@ -246,10 +243,9 @@ class OoxmlOutput(unittest.TestCase):
             return ET.tostring(root)
 
         self.amend({SHEET_RELS: add_unknown, "xl/embeddings/oleObject1.bin": lambda _: b"unsupported"})
-        for append in (False, True):
-            with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*嵌入物件.*整張工作表"):
-                export_excel(self.source, self.output, jobs, append=append)
-            self.assertEqual(self.output.read_bytes(), b"prior")
+        with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*嵌入物件.*整張工作表"):
+            export_excel(self.source, self.output, jobs)
+        self.assertEqual(self.output.read_bytes(), b"prior")
 
     def test_application_can_insert_to_right_of_independent_structure(self):
         book, sheet = self.new_book()
@@ -273,7 +269,7 @@ class OoxmlOutput(unittest.TestCase):
         book.close()
         subfolder = self.folder / "不同資料夾"
         with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*相對路徑超連結.*D2"):
-            export_excel(self.source, subfolder / "結果.xlsx", self.jobs("A"), append=True)
+            export_excel(self.source, subfolder / "結果.xlsx", self.jobs("A"))
         self.assertFalse(subfolder.exists())
         export_excel(self.source, self.output, self.jobs("A"))
         self.preserved_parts({"xl/worksheets/sheet1.xml"})
@@ -283,15 +279,181 @@ class OoxmlOutput(unittest.TestCase):
         finally:
             result.close()
 
-    def test_unbounded_drawing_reports_why_neither_mode_is_safe(self):
+    def test_one_cell_chart_anchor_moves_without_changing_dimensions(self):
         book, sheet = self.new_book()
         sheet.add_chart(BarChart(), "F3")
         book.save(self.source)
         book.close()
-        with self.assertRaises(UnsafeWorkbook) as caught:
-            export_excel(self.source, self.output, self.jobs("A"))
-        self.assertNotIsInstance(caught.exception, InsertionBlocked)
-        self.assertIn("圖表", str(caught.exception))
-        self.assertIn("F3", str(caught.exception))
-        self.assertIn("右側儲存格", str(caught.exception))
-        self.assertFalse(self.output.exists())
+        export_excel(self.source, self.output, self.jobs("A"))
+        with ZipFile(self.source) as original, ZipFile(self.output) as result:
+            old = ET.fromstring(original.read(DRAWING_PART))[0]
+            new = ET.fromstring(result.read(DRAWING_PART))[0]
+            self.assertEqual(new.findtext(f"./{{{DRAWING}}}from/{{{DRAWING}}}col"), "6")
+            self.assertEqual(old.find(f"{{{DRAWING}}}ext").attrib, new.find(f"{{{DRAWING}}}ext").attrib)
+
+    def fixture_with_printer(self, *, damage=None):
+        book, sheet = self.new_book()
+        sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+        sheet.page_setup.orientation = "landscape"
+        sheet.page_setup.fitToWidth = 1
+        sheet.page_setup.fitToHeight = 0
+        sheet.page_setup.id = "rId8"
+        sheet.page_margins.left = 0.42
+        sheet.page_margins.right = 0.51
+        sheet.print_options.horizontalCentered = True
+        sheet.print_area = ["B1:D8", "F1:G5"]
+        sheet.print_title_cols = "B:D"
+        sheet.print_title_rows = "1:2"
+        sheet.oddHeader.center.text = "報表"
+        book.save(self.source)
+        book.close()
+        # DEVMODEW 固定欄位，印表機資料是原樣保留的二進位元件。
+        driver = bytearray(220)
+        device_name = "測試印表機".encode("utf-16le")
+        driver[:len(device_name)] = device_name
+        struct.pack_into("<HHHHIhh", driver, 64, 0x0401, 0x0100, len(driver), 0, 3, 2, 9)
+        part = "xl/printConfig/device-a.bin"
+
+        def manifest(data):
+            root = ET.fromstring(data)
+            ET.SubElement(root, f"{{{CONTENT_TYPES}}}Override", PartName="/" + part,
+                          ContentType="application/octet-stream" if damage == "mime" else PRINTER_TYPE)
+            return ET.tostring(root)
+
+        def relations(_):
+            root = ET.Element(f"{{{PACKAGE}}}Relationships")
+            ET.SubElement(root, f"{{{PACKAGE}}}Relationship",
+                          Id="rId9" if damage == "id" else "rId8",
+                          Type=OFFICE + ("/vmlDrawing" if damage == "type" else "/printerSettings"),
+                          Target="../printConfig/device-a.bin")
+            return ET.tostring(root)
+
+        updates = {"[Content_Types].xml": manifest, SHEET_RELS: relations}
+        if damage != "target":
+            updates[part] = lambda _: bytes(driver)
+        self.amend(updates)
+        return part, bytes(driver)
+
+    def test_printer_settings_remain_byte_identical_and_print_ranges_shift(self):
+        part, driver = self.fixture_with_printer()
+        jobs = self.jobs("A", "D")
+        source_bytes = self.source.read_bytes()
+        export_excel(self.source, self.output, jobs)
+        self.assertEqual(self.source.read_bytes(), source_bytes)
+        self.preserved_parts({"xl/worksheets/sheet1.xml", "xl/workbook.xml"})
+        with ZipFile(self.output) as archive:
+            self.assertEqual(archive.read(part), driver)
+            sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+            self.assertEqual(sheet.find(f"{{{MAIN}}}pageSetup").get(f"{{{OFFICE}}}id"), "rId8")
+        result = load_workbook(self.output)
+        try:
+            sheet = result.active
+            self.assertEqual(sheet.page_setup.paperSize, int(sheet.PAPERSIZE_A4))
+            self.assertEqual(sheet.page_setup.orientation, "landscape")
+            self.assertEqual((sheet.page_setup.fitToWidth, sheet.page_setup.fitToHeight), (1, 0))
+            self.assertEqual((sheet.page_margins.left, sheet.page_margins.right), (0.42, 0.51))
+            self.assertTrue(sheet.print_options.horizontalCentered)
+            self.assertEqual(sheet.oddHeader.center.text, "報表")
+            self.assertEqual(sheet.print_title_cols, "$C:$E")
+            self.assertEqual(sheet.print_title_rows, "$1:$2")
+            self.assertEqual(sheet.print_area, "'資料工作表'!$C$1:$E$8,'資料工作表'!$H$1:$I$5")
+        finally:
+            result.close()
+
+    def test_broken_printer_relationships_are_reported_without_writing_output(self):
+        for damage in ("id", "type", "target", "mime"):
+            with self.subTest(damage=damage):
+                self.fixture_with_printer(damage=damage)
+                self.output.write_bytes(b"prior")
+                with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*印表機設定.*整張工作表"):
+                    export_excel(self.source, self.output, self.jobs("A"))
+                self.assertEqual(self.output.read_bytes(), b"prior")
+
+    def test_passive_custom_xml_and_default_printer_content_type(self):
+        part, _ = self.fixture_with_printer()
+        custom = "customXml/unlisted.xml"
+        custom_xml = b'<settings xmlns="urn:example:transport"><source>A2</source></settings>'
+
+        def root_relationships(data):
+            root = ET.fromstring(data)
+            ET.SubElement(root, f"{{{PACKAGE}}}Relationship", Id="rIdCustom",
+                          Type=OFFICE + "/customXml", Target=custom)
+            return ET.tostring(root)
+
+        def manifest(data):
+            root = ET.fromstring(data)
+            override = next(node for node in root if node.get("PartName") == "/" + part)
+            root.remove(override)
+            ET.SubElement(root, f"{{{CONTENT_TYPES}}}Default", Extension="bin", ContentType=PRINTER_TYPE)
+            return ET.tostring(root)
+
+        self.amend({"[Content_Types].xml": manifest, "_rels/.rels": root_relationships, custom: lambda _: custom_xml})
+        export_excel(self.source, self.output, self.jobs("A"))
+        self.preserved_parts({"xl/worksheets/sheet1.xml", "xl/workbook.xml"})
+        with ZipFile(self.output) as output:
+            self.assertEqual(output.read(custom), custom_xml)
+
+    def test_shared_formula_and_calc_chain_follow_inserted_column(self):
+        book, sheet = self.new_book()
+        sheet["B2"] = "23"
+        sheet["B3"] = "42"
+        sheet["C2"], sheet["C3"] = "=B2*2", "=B3*2"
+        book.save(self.source)
+        book.close()
+
+        def elide_copied_formula(data):
+            root = ET.fromstring(data)
+            for row in (2, 3):
+                formula = root.find(f".//{{{MAIN}}}c[@r='C{row}']/{{{MAIN}}}f")
+                formula.set("t", "shared")
+                formula.set("si", "0")
+                if row == 2:
+                    formula.set("ref", "C2:C3")
+                else:
+                    formula.text = None
+            return ET.tostring(root)
+
+        def relations(data):
+            root = ET.fromstring(data)
+            ET.SubElement(root, f"{{{PACKAGE}}}Relationship", Id="rIdChain",
+                          Type=OFFICE + "/calcChain", Target="calcChain.xml")
+            return ET.tostring(root)
+
+        def manifest(data):
+            root = ET.fromstring(data)
+            ET.SubElement(root, f"{{{CONTENT_TYPES}}}Override", PartName="/xl/calcChain.xml",
+                          ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml")
+            return ET.tostring(root)
+
+        chain = f'<calcChain xmlns="{MAIN}"><c r="C2" i="1"/><c r="C3"/></calcChain>'.encode()
+        self.amend({"xl/worksheets/sheet1.xml": elide_copied_formula,
+                    "xl/_rels/workbook.xml.rels": relations,
+                    "[Content_Types].xml": manifest, "xl/calcChain.xml": lambda _: chain})
+        export_excel(self.source, self.output, self.jobs("A"))
+        result = load_workbook(self.output)
+        try:
+            self.assertEqual(result.active["D2"].value, "=C2*2")
+            self.assertEqual(result.active["D3"].value, "=C3*2")
+        finally:
+            result.close()
+        with ZipFile(self.output) as output:
+            self.assertEqual([item.get("r") for item in ET.fromstring(output.read("xl/calcChain.xml"))],
+                             ["D2", "D3"])
+
+    def test_duplicate_cell_coordinates_stop_export_and_preserve_destination(self):
+        book, _ = self.new_book()
+        book.save(self.source)
+        book.close()
+        jobs = self.jobs("A")
+
+        def duplicate_cell(data):
+            root = ET.fromstring(data)
+            row = root.find(f".//{{{MAIN}}}row[@r='2']")
+            ET.SubElement(row, f"{{{MAIN}}}c", r="D2", t="inlineStr")
+            return ET.tostring(root)
+
+        self.amend({"xl/worksheets/sheet1.xml": duplicate_cell})
+        self.output.write_bytes(b"previous")
+        with self.assertRaisesRegex(UnsafeWorkbook, "資料工作表.*儲存格欄號無效或重複"):
+            export_excel(self.source, self.output, jobs)
+        self.assertEqual(self.output.read_bytes(), b"previous")

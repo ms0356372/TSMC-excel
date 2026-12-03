@@ -14,6 +14,7 @@ from xml.parsers.expat import ExpatError
 
 from openpyxl.formula import Tokenizer
 from openpyxl.formula.tokenizer import TokenizerError
+from openpyxl.formula.translate import Translator, TranslatorError
 from openpyxl.utils.cell import column_index_from_string, get_column_letter, range_boundaries
 
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -34,10 +35,10 @@ WORKBOOK_RELATIONS = {
 }
 SHEET_RELATIONS = {
     "hyperlink": "超連結", "comments": "註解", "vmlDrawing": "傳統繪圖／註解框",
-    "table": "Excel 組件／表格", "drawing": "圖片或圖表",
+    "table": "Excel 組件／表格", "drawing": "圖片或圖表", "printerSettings": "印表機設定",
 }
 UNSUPPORTED_SHEET = {
-    "conditionalFormatting": "條件式格式", "dataValidations": "資料驗證", "customSheetViews": "自訂工作表檢視",
+    "customSheetViews": "自訂工作表檢視",
     "extLst": "進階工作表擴充", "controls": "表單控制項", "oleObjects": "嵌入物件",
     "pivotTableParts": "樞紐分析表", "scenarios": "分析藍本", "protectedRanges": "受保護範圍",
     "sheetProtection": "工作表保護", "cellWatches": "監看儲存格", "smartTags": "智慧標籤",
@@ -46,6 +47,7 @@ SAFE_SHEET = {
     "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr",
     "autoFilter", "sortState", "mergeCells", "hyperlinks", "printOptions", "pageMargins", "pageSetup",
     "headerFooter", "rowBreaks", "colBreaks", "drawing", "legacyDrawing", "tableParts", "ignoredErrors",
+    "conditionalFormatting", "dataValidations", "legacyDrawingHF",
 }
 RELATION_LABELS = {
     **SHEET_RELATIONS, "chart": "圖表", "image": "圖片", "pivotTable": "樞紐分析表",
@@ -54,21 +56,16 @@ RELATION_LABELS = {
     "legacyDrawingHF": "頁首頁尾繪圖", "chartsheet": "圖表工作表", "person": "註解作者資料",
 }
 VBA_RELATION = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
-SIMPLE_FUNCTIONS = {
-    "SUM", "SUMIF", "SUMIFS", "AVERAGE", "AVERAGEIF", "AVERAGEIFS",
-    "MIN", "MAX", "COUNT", "COUNTA", "COUNTBLANK", "COUNTIF", "COUNTIFS",
-    "ABS", "AND", "OR", "NOT", "IF", "IFERROR", "ROUND", "ROUNDUP", "ROUNDDOWN",
-    "LEFT", "RIGHT", "MID", "LEN", "LOWER", "UPPER", "TRIM", "CONCATENATE",
-    "VLOOKUP", "HLOOKUP", "INDEX", "MATCH", "SUBTOTAL", "DATE", "YEAR", "MONTH", "DAY",
-}
+PRINTER_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"
+DOCUMENT_TYPE_PREFIX = "application/vnd.openxmlformats-package."
+CELL_REF = re.compile(r"(\$?)([A-Z]{1,3})(\$?[1-9][0-9]*)?", re.IGNORECASE)
+ROW_RANGE = re.compile(r"\$?[1-9][0-9]*:\$?[1-9][0-9]*")
+DEFINED_IDENTIFIER = re.compile(r"[^\W\d][\w.]*|[\\][\w.]+", re.UNICODE)
+STRUCTURED_REF = re.compile(r"(?:[^\W\d][\w.]*)?\[.+\]", re.DOTALL)
 
 
 class UnsafeWorkbook(ValueError):
     """原始元件的保留或相依關係無法確認。"""
-
-
-class InsertionBlocked(UnsafeWorkbook):
-    """已確認至少可改用最右側方案的插欄限制。"""
 
 
 @dataclass(frozen=True)
@@ -138,6 +135,49 @@ def relationship_path(owner):
     return posixpath.join(folder, "_rels", filename + ".rels")
 
 
+def passive_part(kind, mime):
+    """可按內容類型驗證的附屬資料不依賴固定封裝路徑。"""
+    return (
+        mime.startswith(("image/", DOCUMENT_TYPE_PREFIX + "core-properties"))
+        or mime == PRINTER_TYPE
+        or mime in (
+            "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+            "application/vnd.openxmlformats-officedocument.custom-properties+xml",
+            "application/vnd.openxmlformats-officedocument.customXmlProperties+xml",
+            "application/vnd.ms-office.chartstyle+xml",
+            "application/vnd.ms-office.chartcolorstyle+xml",
+            "application/vnd.ms-excel.person+xml",
+        )
+        or (kind in ("customXml", "customUI", "ui", "extensibility") and mime in ("application/xml", "text/xml"))
+    )
+
+
+def shift_range(ref, plan, feature):
+    try:
+        start, top, end, bottom = bounds(ref)
+        if plan.shift(end) > MAX_COLUMN:
+            raise ValueError
+        a, b = coordinate(plan.shift(start), top), coordinate(plan.shift(end), bottom)
+        return a if a == b else f"{a}:{b}"
+    except ValueError:
+        raise feature.error("儲存格參照無效或插欄後超出 Excel 欄位上限。") from None
+
+
+def check_relative_reference(column, reference_plan, context):
+    origin_plan, ranges = context
+    origin = ranges[0][0]
+    offset = column - origin
+    expected = reference_plan.shift(column) - origin_plan.shift(origin)
+    boundaries = set(origin_plan.insertions)
+    boundaries.update(point - offset for point in reference_plan.insertions)
+    for left, _, right, _ in ranges:
+        columns = {left, right}
+        columns.update(point for point in boundaries if left <= point <= right)
+        columns.update(point - 1 for point in boundaries if left <= point - 1 <= right)
+        if any(reference_plan.shift(cell + offset) - origin_plan.shift(cell) != expected for cell in columns):
+            raise ValueError("跨插入位置的相對公式無法用同一條規則保留")
+
+
 class WorkbookPackage:
     def __init__(self, archive, source, destination):
         self.archive = archive
@@ -149,9 +189,11 @@ class WorkbookPackage:
         self.allowed = set(BASE_PARTS)
         self.sheets = {}
         self.by_name = {}
-        self.insert_issues = []
-        self.append_issues = []
-        self.reference_columns = defaultdict(int)
+        self.formulas = []
+        self.related_documents = {}
+        self.sheet_ids = {}
+        self.calc_chain = None
+        self.has_cell_formulas = False
         self._inspect()
 
     def xml(self, part, feature, *, dom=False):
@@ -196,6 +238,42 @@ class WorkbookPackage:
         self.allowed.add(part)
         return part
 
+    def media_type(self, part):
+        extension = posixpath.splitext(part)[1].lstrip(".").lower()
+        return self.content_types.get(part, self.default_types.get(extension, ""))
+
+    def preserve(self, owner, relations, feature, used=None, compatible=None):
+        """驗證不需要欄位位移的關聯樹，輸出時原樣複製各元件。"""
+        used = set() if used is None else used
+        for relation in relations.values():
+            detail = feature.at_relation(relation.kind)
+            if relation.mode == "External":
+                self.check_external(relation.target, detail)
+                continue
+            part = self.target(owner, relation, detail)
+            if part in used:
+                continue
+            used.add(part)
+            if compatible and not compatible(relation.kind, self.media_type(part)):
+                raise detail.error("無法確認附屬元件與工作表座標無關。")
+            self.preserve(part, self.relationships(part, detail), detail, used, compatible)
+
+    def check_external(self, target, feature):
+        if (not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target)
+                and not target.startswith(("/", "\\"))
+                and self.source.resolve().parent != self.destination.resolve().parent):
+            raise feature.error("另存到其他資料夾會改變相對路徑目標。")
+
+    @cached_property
+    def relation_documents(self):
+        return {}
+
+    def _relation_document(self, owner, feature):
+        part = relationship_path(owner)
+        if part not in self.relation_documents:
+            self.relation_documents[part] = self.xml(part, feature, dom=True)
+        return self.relation_documents[part]
+
     def _inspect(self):
         all_sheets = Feature("全部", "活頁簿結構", "整份活頁簿")
         manifest = self.xml("[Content_Types].xml", all_sheets)
@@ -212,27 +290,38 @@ class WorkbookPackage:
         workbook = self.target("", workbooks[0], all_sheets)
         for relation in root_relations.values():
             if relation != workbooks[0]:
-                target = self.target("", relation, all_sheets.at_relation(relation.kind))
-                if target not in BASE_PARTS:
-                    raise all_sheets.at_relation(relation.kind).error("無法確認此活頁簿層級元件可完整保留。")
-        root = self.xml(workbook, all_sheets)
-        if root.tag != f"{{{MAIN}}}workbook":
+                if relation.kind in ("origin", "signature"):
+                    raise all_sheets.at_relation(relation.kind).error("修改已簽章的封裝會使原有簽章失效。")
+                self.preserve("", {relation.id: relation}, all_sheets, compatible=passive_part)
+        self.workbook_part = workbook
+        self.workbook_document = self.xml(workbook, all_sheets, dom=True)
+        root = self.workbook_document.documentElement
+        if root.namespaceURI != MAIN or root.localName != "workbook":
             raise all_sheets.error("活頁簿 XML 格式不受支援。")
         relations = self.relationships(workbook, all_sheets)
         for relation in relations.values():
             feature = all_sheets.at_relation(relation.kind)
             if relation.kind in WORKBOOK_RELATIONS and relation.type == OFFICE + "/" + relation.kind:
-                self.target(workbook, relation, feature)
+                part = self.target(workbook, relation, feature)
+                if relation.kind == "calcChain":
+                    self.calc_chain = part, self.xml(part, feature, dom=True)
+            elif relation.kind in ("customXml", "volatileDependencies", "person", "customUI"):
+                self.preserve(workbook, {relation.id: relation}, feature, compatible=passive_part)
+            elif relation.kind == "externalLink" and relation.type == OFFICE + "/externalLink":
+                self.preserve(workbook, {relation.id: relation}, feature,
+                              compatible=lambda kind, mime: kind == "externalLink" and bool(mime))
             elif relation.type == VBA_RELATION:
                 if self.source.suffix.lower() != ".xlsm":
                     raise feature.error("含巨集的來源須使用 .xlsm。")
-                self.target(workbook, relation, feature)
+                self.preserve(workbook, {relation.id: relation}, feature,
+                              compatible=lambda kind, mime: kind in ("vbaProject", "vbaData") and bool(mime))
             else:
                 raise feature.error("無法確認活頁簿層級的關聯及欄位相依性。")
-        for node in root.findall(f"./{{{MAIN}}}sheets/{{{MAIN}}}sheet"):
-            name = node.get("name", "")
+        sheets_node = first(root, "sheets")
+        for node in node_children(sheets_node, "sheet") if sheets_node else []:
+            name = node.getAttribute("name")
             feature = Feature(name, "工作表", "整張工作表")
-            relation = relations.get(node.get(f"{{{OFFICE}}}id"))
+            relation = relations.get(node.getAttributeNS(OFFICE, "id"))
             if relation is None or relation.type != OFFICE + "/worksheet":
                 raise feature.error("找不到有效的工作表關聯。")
             part = self.target(workbook, relation, feature)
@@ -240,105 +329,166 @@ class WorkbookPackage:
                 raise feature.error("重複的工作表名稱或目標。")
             self.sheets[name] = Worksheet(self, name, part)
             self.by_name[name.casefold()] = name
+            sheet_id = node.getAttribute("sheetId")
+            if not sheet_id.isdigit() or sheet_id in self.sheet_ids:
+                raise feature.error("工作表數字識別碼無效或重複。")
+            self.sheet_ids[sheet_id] = name
         if not self.sheets:
             raise all_sheets.error("活頁簿沒有可輸出的工作表。")
 
-        extensions = root.find(f"{{{MAIN}}}extLst")
+        extensions = first(root, "extLst")
         if extensions is not None:
-            calculation_features = "{http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures}calcFeatures"
-            if any(not list(extension) or any(item.tag != calculation_features for item in extension)
-                   for extension in extensions):
-                raise all_sheets.error("含進階活頁簿擴充，無法確認其中的欄位相依性。")
-        for item in root.findall(f"./{{{MAIN}}}definedNames/{{{MAIN}}}definedName"):
-            scope = "全部"
-            if item.get("localSheetId", "").isdigit():
-                index = int(item.get("localSheetId"))
-                if index < len(self.sheets):
-                    scope = list(self.sheets)[index]
-            formula = item.text or ""
-            name = item.get("name", "")
-            if name == "_xlnm._FilterDatabase" and self._matches_filter(scope, formula):
-                # 工作表的 autoFilter 會檢查同一個範圍。
-                continue
-            kind = "篩選範圍" if name == "_xlnm._FilterDatabase" else "定義名稱"
-            feature = Feature(scope, f"{kind}「{name}」", formula or "活頁簿")
-            self.insert_issues.append(feature.error("插欄可能改變名稱的參照。"))
-            if formula:
-                self.inspect_formula(formula, feature, "" if scope == "全部" else scope)
+            known = {"calcFeatures", "workbookPr"}
+            for extension in node_children(extensions):
+                for item in node_children(extension):
+                    if item.localName not in known:
+                        raise all_sheets.error(f"無法確認活頁簿擴充「{item.localName}」的欄位相依性。")
+        names = first(root, "definedNames")
+        for item in node_children(names, "definedName") if names else []:
+            sheet_index = item.getAttribute("localSheetId")
+            if sheet_index and (not sheet_index.isdigit() or int(sheet_index) >= len(self.sheets)):
+                raise all_sheets.error("定義名稱的工作表範圍無效。")
+            scope = list(self.sheets)[int(sheet_index)] if sheet_index else ""
+            feature = Feature(scope or "全部", f"定義名稱「{item.getAttribute('name')}」", xml_text(item))
+            self.register_formula(workbook, item, scope, feature)
         for sheet in self.sheets.values():
             sheet.inspect()
-        extra = self.members - self.allowed
-        if extra:
-            part = min(extra)
-            raise all_sheets.error(f"含未識別或未建立關聯的元件（{posixpath.basename(part)}），"
-                                   "無法確認原有結構的完整性。")
+        for part in sorted(self.members - self.allowed):
+            if not self.relationships(part, all_sheets) and passive_part("", self.media_type(part)):
+                continue
+            raise all_sheets.error(f"無法判定元件「{posixpath.basename(part)}」的欄位相依性。")
 
-    def _matches_filter(self, scope, formula):
-        if scope not in self.sheets or "!" not in formula:
-            return False
-        sheet, ref = formula.rsplit("!", 1)
-        auto_filter = first(self.sheets[scope].root, "autoFilter")
-        return (auto_filter is not None and sheet.strip("'").replace("''", "'") == scope
-                and ref.replace("$", "") == auto_filter.getAttribute("ref"))
+    def register_formula(self, part, node, sheet, feature, *, attribute=None, areas=()):
+        self.formulas.append((part, node, sheet, feature, attribute, areas))
 
-    def inspect_formula(self, formula, feature, default_sheet):
-        """在最右側模式預留靜態參照欄位，遇到無法解析的參照則阻止。"""
+    def translate_formula(self, formula, sheet, feature, plans, areas=()):
+        if not formula:
+            return formula
         try:
             tokens = Tokenizer("=" + formula.removeprefix("=")).items
+            changed = False
             for token in tokens:
                 if token.type == "FUNC" and token.subtype == "OPEN":
-                    if token.value[:-1].upper() not in SIMPLE_FUNCTIONS:
-                        raise ValueError("可能有動態或未識別的函式")
-                if token.type != "OPERAND" or token.subtype != "RANGE":
-                    continue
-                value = token.value
-                if "!" in value:
-                    sheet, ref = value.rsplit("!", 1)
-                    sheet = sheet.removeprefix("'").removesuffix("'").replace("''", "'")
-                    name = self.by_name.get(sheet.casefold())
-                else:
-                    name, ref = default_sheet, value
-                if not name or not ref:
-                    raise ValueError("未識別的工作表或範圍")
-                _, _, end, _ = bounds(ref)
-                self.reference_columns[name] = max(self.reference_columns[name], end)
-        except (ValueError, IndexError, TokenizerError):
-            self.append_issues.append(feature.error("無法確認公式、名稱或圖表參照是否會讀到新增的資料。"))
+                    function = token.value[:-1].rsplit(".", 1)[-1].upper()
+                    if function in ("INDIRECT", "OFFSET"):
+                        raise ValueError("無法靜態確認動態參照")
+                if token.type == "OPERAND" and token.subtype == "RANGE":
+                    rewritten = self.translate_operand(token.value, sheet, plans, areas)
+                    changed |= rewritten != token.value
+                    token.value = rewritten
+            if changed:
+                return ("=" if formula.startswith("=") else "") + "".join(token.value for token in tokens)
+            return formula
+        except (ValueError, IndexError, TokenizerError) as exc:
+            raise feature.error(f"無法安全更新參照：{exc}。") from None
 
-    def plans(self, jobs, append):
+    def translate_operand(self, value, sheet, plans, areas):
+        if STRUCTURED_REF.fullmatch(value):
+            return value
+        implicit = "@" if value.startswith("@") else ""
+        value = value.removeprefix("@")
+        qualifier, bang, ref = value.rpartition("!")
+        if bang:
+            if "!" in qualifier:
+                raise ValueError("範圍兩端重複指定工作表")
+            name = qualifier.strip("'").replace("''", "'")
+            if name.startswith("["):
+                return implicit + value
+            sheet = self.by_name.get(name.casefold())
+            if sheet is None:
+                raise ValueError("工作表參照不明或跨越多張工作表")
+        if STRUCTURED_REF.fullmatch(ref) or ROW_RANGE.fullmatch(ref):
+            return implicit + value
+        parts = ref.split(":")
+        matches = [CELL_REF.fullmatch(part) for part in parts]
+        if len(parts) > 2 or not all(matches) or (len(parts) == 1 and not matches[0][3]):
+            if DEFINED_IDENTIFIER.fullmatch(ref):
+                return implicit + value
+            raise ValueError("無法辨識 A1 參照")
+        try:
+            bounds(ref)
+        except ValueError:
+            if DEFINED_IDENTIFIER.fullmatch(ref):
+                return implicit + value
+            raise
+        if not sheet:
+            raise ValueError("未限定工作表的定義名稱參照")
+        plan = plans[sheet]
+        rewritten = []
+        for match in matches:
+            absolute, letters, row = match.groups()
+            column = column_index_from_string(letters)
+            if areas and not absolute:
+                check_relative_reference(column, plan, areas)
+            new_column = plan.shift(column)
+            if new_column > MAX_COLUMN:
+                raise ValueError("參照超出 Excel 欄位上限")
+            rewritten.append(f"{absolute}{get_column_letter(new_column)}{row or ''}")
+        return implicit + qualifier + bang + ":".join(rewritten)
+
+    def plans(self, jobs):
         per_sheet = defaultdict(list)
         for job in jobs:
             scan, _, _ = job
             if scan.sheet_name not in self.sheets:
                 raise ValueError(f"找不到工作表「{scan.sheet_name}」")
             per_sheet[scan.sheet_name].append(job)
-
-        def build(use_right_edge):
-            if use_right_edge and self.append_issues:
-                raise self.append_issues[0]
-            return {
-                name: self.sheets[name].plan(items, use_right_edge, self.reference_columns[name])
-                for name, items in per_sheet.items()
-            }
-
-        if append:
-            return build(True)
-        try:
-            if self.insert_issues:
-                raise self.insert_issues[0]
-            return build(False)
-        except UnsafeWorkbook as insertion:
-            try:
-                build(True)
-            except UnsafeWorkbook as right:
-                # 欄位上限時，保留占用該空間的相依元件資訊。
-                raise UnsafeWorkbook(f"{insertion}\n\n無法改用工作表最右側：{right}") from None
-            raise InsertionBlocked(str(insertion)) from None
+        return {name: sheet.plan(per_sheet[name]) for name, sheet in self.sheets.items()}
 
     def rewrite(self, plans, validate_text):
         changes = {}
+        documents = {}
+        for part, node, sheet, feature, attribute, areas in self.formulas:
+            original = node.getAttribute(attribute) if attribute else xml_text(node)
+            context = (plans[sheet], areas) if areas else ()
+            if attribute == "Target" and original.startswith("#"):
+                value = "#" + self.translate_formula(original[1:], sheet, feature, plans)
+            else:
+                value = self.translate_formula(original, sheet, feature, plans, context)
+            if value != original:
+                if attribute:
+                    node.setAttribute(attribute, value)
+                else:
+                    set_xml_text(node, value)
+                documents[part] = node.ownerDocument
+        for part, document in self.related_documents.items():
+            documents[part] = document
+        if self.has_cell_formulas:
+            root = self.workbook_document.documentElement
+            calc = first(root, "calcPr")
+            if calc is None:
+                calc = make_element(root, "calcPr")
+                following = {"oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr",
+                             "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"}
+                root.insertBefore(calc, next((node for node in node_children(root)
+                                              if node.localName in following), None))
+            if calc.getAttribute("fullCalcOnLoad") != "1":
+                calc.setAttribute("fullCalcOnLoad", "1")
+                documents[self.workbook_part] = self.workbook_document
+        for part, document in documents.items():
+            changes[part] = serialize(document)
+        if self.calc_chain is not None:
+            part, document = self.calc_chain
+            chain = document.documentElement
+            feature = Feature("全部", "計算鏈", "公式儲存格")
+            if chain.namespaceURI != MAIN or chain.localName != "calcChain":
+                raise feature.error("計算鏈 XML 結構無效。")
+            changed = False
+            sheet = next(iter(self.sheet_ids))
+            for item in node_children(chain, "c"):
+                sheet = item.getAttribute("i") or sheet
+                if sheet not in self.sheet_ids:
+                    raise feature.error("計算鏈引用不存在的工作表。")
+                ref = item.getAttribute("r")
+                new = shift_range(ref, plans[self.sheet_ids[sheet]], feature)
+                if new != ref:
+                    item.setAttribute("r", new)
+                    changed = True
+            if changed:
+                changes[part] = serialize(document)
         for name, plan in plans.items():
-            changes.update(self.sheets[name].rewrite(plan, validate_text))
+            if plan.jobs:
+                changes.update(self.sheets[name].rewrite(plan, validate_text))
         return changes
 
 
@@ -367,18 +517,9 @@ class Worksheet:
         self.hyperlinks = first(self.root, "hyperlinks")
         self.comment_parts = {}
         self.vml_parts = {}
-        self.insert_issues = []
-        self.append_issues = []
+        self.tables = {}
+        self.drawings = {}
         self.base_right = 0
-
-    def limit(self, kind, ref, reason, *, right=None, workbook_level=False):
-        feature = Feature(self.name, kind, ref or "整張工作表")
-        error = feature.error(reason)
-        if workbook_level:
-            self.package.insert_issues.append(error)
-        else:
-            self.insert_issues.append((right, error))
-        return feature
 
     def reserve(self, ref, feature):
         try:
@@ -420,52 +561,36 @@ class Worksheet:
         return rows
 
     def inspect(self):
-        for row, (_, cells) in self.rows.items():
-            self.base_right = max(self.base_right, max(cells, default=0))
-            for column, cell in cells.items():
-                formula = first(cell, "f")
-                if formula is None:
-                    continue
-                ref = formula.getAttribute("ref") or coordinate(column, row)
-                feature = self.limit("公式", ref, "插欄可能改變此公式或其他工作表的欄位參照。",
-                                     workbook_level=True)
-                self.reserve(ref, feature)
-                if formula.getAttribute("t") not in ("", "normal"):
-                    self.package.append_issues.append(feature.error("此為共用、陣列或資料表公式，無法確認擴展範圍。"))
-                else:
-                    self.package.inspect_formula(xml_text(formula), feature, self.name)
-
+        self._inspect_cell_formulas()
         self._inspect_relations()
         for element in node_children(self.root):
             name = element.localName
             if name in UNSUPPORTED_SHEET or element.namespaceURI != MAIN or name not in SAFE_SHEET:
                 region = element.getAttribute("sqref") or element.getAttribute("ref") or "整張工作表"
                 feature = Feature(self.name, UNSUPPORTED_SHEET.get(name, name), region)
-                raise feature.error("無法確認此元件的欄位相依性，已停止輸出。")
+                raise feature.error("無法確認此元件的欄位相依性。")
             if name == "mergeCells":
                 for merge in node_children(element, "mergeCell"):
                     ref = merge.getAttribute("ref")
-                    feature = Feature(self.name, "合併儲存格", ref)
-                    end = self.reserve(ref, feature)
-                    self.limit(feature.kind, ref, "插欄可能拆開或移動合併範圍。", right=end)
-            elif name in ("autoFilter", "sortState"):
-                ref = element.getAttribute("ref")
-                if ref:
-                    feature = Feature(self.name, "篩選／排序", ref)
-                    end = self.reserve(ref, feature)
-                    self.limit(feature.kind, ref, "插欄可能改變篩選欄位或排序範圍。", right=end)
-            elif name == "sheetViews":
-                for view in node_children(element, "sheetView"):
-                    pane = first(view, "pane")
-                    ref = view.getAttribute("topLeftCell") or (pane.getAttribute("topLeftCell") if pane else "")
-                    if pane is not None or ref:
-                        self.limit("工作表窗格", ref, "插欄可能改變凍結或分割位置。")
-            elif name in ("rowBreaks", "colBreaks", "ignoredErrors"):
-                region = "整張工作表"
-                self.limit(name if name == "ignoredErrors" else "分頁線", region, "無法安全更新插欄後的位置。")
-                if name == "colBreaks":
-                    self.base_right = max(self.base_right, *[int(child.getAttribute("id"))
-                                                           for child in node_children(element, "brk")], 0)
+                    self.reserve(ref, Feature(self.name, "合併儲存格", ref))
+            elif name in ("conditionalFormatting", "dataValidations"):
+                nodes = [element] if name == "conditionalFormatting" else node_children(element, "dataValidation")
+                for node in nodes:
+                    refs = node.getAttribute("sqref")
+                    feature = Feature(self.name, "條件式格式" if name == "conditionalFormatting" else "資料驗證", refs)
+                    try:
+                        areas = tuple(bounds(ref) for ref in refs.split())
+                    except ValueError:
+                        raise feature.error("套用範圍無效。") from None
+                    if not areas:
+                        raise feature.error("缺少套用範圍。")
+                    for tag in ("formula", "formula1", "formula2"):
+                        for formula in node.getElementsByTagNameNS(MAIN, tag):
+                            self.package.register_formula(self.part, formula, self.name, feature, areas=areas)
+                    for threshold in node.getElementsByTagNameNS(MAIN, "cfvo"):
+                        if threshold.getAttribute("type") == "formula":
+                            self.package.register_formula(self.part, threshold, self.name, feature,
+                                                          attribute="val", areas=areas)
 
         if self.columns:
             prior = 0
@@ -479,18 +604,73 @@ class Worksheet:
         if dimension is not None and dimension.getAttribute("ref"):
             self.reserve(dimension.getAttribute("ref"), self.feature)
 
+    def _inspect_cell_formulas(self):
+        shared, formulas = {}, []
+        for row, (_, cells) in self.rows.items():
+            self.base_right = max(self.base_right, max(cells, default=0))
+            for column, cell in cells.items():
+                formula = first(cell, "f")
+                if formula is None:
+                    continue
+                self.package.has_cell_formulas = True
+                ref = coordinate(column, row)
+                feature = Feature(self.name, "公式", formula.getAttribute("ref") or ref)
+                kind = formula.getAttribute("t")
+                if kind not in ("", "normal", "shared"):
+                    raise feature.error("陣列、資料表或溢位公式的範圍無法安全改寫。")
+                if kind == "shared":
+                    index = formula.getAttribute("si")
+                    text = xml_text(formula)
+                    if not index.isdigit():
+                        raise feature.error("共用公式缺少有效的識別碼。")
+                    if text:
+                        if index in shared or not formula.getAttribute("ref"):
+                            raise feature.error("共用公式範圍或主公式無效。")
+                        try:
+                            area = bounds(formula.getAttribute("ref"))
+                        except ValueError:
+                            raise feature.error("共用公式範圍無效。") from None
+                        shared[index] = (ref, text, area)
+                    formulas.append((formula, ref, feature))
+                else:
+                    self.package.register_formula(self.part, formula, self.name, feature)
+        for formula, ref, feature in formulas:
+            index = formula.getAttribute("si")
+            if index not in shared:
+                raise feature.error("找不到共用公式的主公式。")
+            origin, text, area = shared[index]
+            column, row, _, _ = bounds(ref)
+            if not (area[0] <= column <= area[2] and area[1] <= row <= area[3]):
+                raise feature.error("共用公式的儲存格超出主公式範圍。")
+            try:
+                expression = Translator("=" + text, origin=origin).translate_formula(ref)[1:]
+            except (ValueError, TokenizerError, TranslatorError):
+                raise feature.error("無法展開共用公式。") from None
+            set_xml_text(formula, expression)
+            for attr in ("t", "si", "ref"):
+                if formula.hasAttribute(attr):
+                    formula.removeAttribute(attr)
+            self.package.register_formula(self.part, formula, self.name, feature)
+            self.package.related_documents[self.part] = self.document
+
     def _inspect_relations(self):
         package = self.package
         relations = package.relationships(self.part, self.feature)
         expected = {"hyperlink": "hyperlink", "drawing": "drawing",
-                    "legacyDrawing": "vmlDrawing", "tablePart": "table"}
+                    "legacyDrawing": "vmlDrawing", "tablePart": "table",
+                    "pageSetup": "printerSettings", "legacyDrawingHF": "vmlDrawing"}
+        header_drawings = set()
+        required = {"drawing", "legacyDrawing", "tablePart", "legacyDrawingHF"}
         for element in self.root.getElementsByTagNameNS(MAIN, "*"):
             rel_id = element.getAttributeNS(OFFICE, "id")
-            if rel_id and (rel_id not in relations or expected.get(element.localName) != relations[rel_id].kind):
+            invalid_id = rel_id and (rel_id not in relations or expected.get(element.localName) != relations[rel_id].kind)
+            if invalid_id or (not rel_id and element.localName in required):
                 region = element.getAttribute("ref") or "整張工作表"
                 relation = expected.get(element.localName, element.localName)
                 raise Feature(self.name, RELATION_LABELS.get(relation, relation), region).error(
                     "工作表引用的關聯識別碼不存在或類型不符。")
+            if rel_id and element.localName == "legacyDrawingHF":
+                header_drawings.add(rel_id)
         for relation in relations.values():
             feature = self.feature.at_relation(relation.kind)
             if relation.kind not in SHEET_RELATIONS or relation.type != OFFICE + "/" + relation.kind:
@@ -503,25 +683,36 @@ class Worksheet:
                 if not links:
                     raise feature.error("找不到此超連結關聯對應的儲存格。")
                 for link in links:
-                    ref = link.getAttribute("ref")
+                    feature = Feature(self.name, "超連結", link.getAttribute("ref"))
                     if relation.target.startswith("#"):
-                        internal = self.limit("活頁簿內超連結", ref, "插欄可能改變超連結的目的座標。",
-                                              workbook_level=True)
-                        package.inspect_formula(relation.target[1:], internal, self.name)
-                    elif (not urlsplit(relation.target).scheme and not relation.target.startswith(("/", "\\"))
-                          and package.source.resolve().parent != package.destination.resolve().parent):
-                        raise Feature(self.name, "相對路徑超連結", ref).error(
-                            "另存到其他資料夾會改變連結目標。請將結果存到來源檔案所在的資料夾。")
+                        document = package._relation_document(self.part, feature)
+                        for node in node_children(document.documentElement, "Relationship", PACKAGE):
+                            if node.getAttribute("Id") == relation.id:
+                                package.register_formula(relationship_path(self.part), node, self.name, feature,
+                                                         attribute="Target")
+                    else:
+                        package.check_external(relation.target, Feature(self.name, "相對路徑超連結", feature.region))
                 continue
             part = package.target(self.part, relation, feature)
-            if relation.kind == "table":
+            if relation.kind == "printerSettings":
+                if package.media_type(part) != PRINTER_TYPE or not package.archive.getinfo(part).file_size:
+                    raise feature.error("印表機設定缺少有效的二進位內容類型或內容。")
+                if package.relationships(part, feature):
+                    raise feature.error("印表機設定含未定義的附屬關聯。")
+            elif relation.kind == "table":
                 self._inspect_table(part, feature)
             elif relation.kind == "drawing":
                 self._inspect_drawing(part, feature)
             elif relation.kind == "comments":
                 self._inspect_comments(part, feature)
-            else:
-                self._inspect_vml(part, feature)
+            elif relation.kind == "vmlDrawing":
+                if relation.id in header_drawings:
+                    root = package.xml(part, feature)
+                    if root.find(f".//{{{EXCEL_VML}}}ClientData") is not None:
+                        raise feature.error("頁首頁尾繪圖含儲存格錨點。")
+                    package.preserve(part, package.relationships(part, feature), feature, compatible=passive_part)
+                else:
+                    self._inspect_vml(part, feature)
 
         if self.hyperlinks:
             for link in node_children(self.hyperlinks, "hyperlink"):
@@ -531,9 +722,7 @@ class Worksheet:
                 if not link.getAttributeNS(OFFICE, "id"):
                     if not link.getAttribute("location"):
                         raise feature.error("找不到超連結目標。")
-                    internal = self.limit("活頁簿內超連結", ref, "插欄可能改變超連結的目的座標。",
-                                          workbook_level=True)
-                    package.inspect_formula(link.getAttribute("location"), internal, self.name)
+                    package.register_formula(self.part, link, self.name, feature, attribute="location")
 
         comments = [note.getAttribute("ref").upper() for _, notes in self.comment_parts.values() for note in notes]
         shapes = [
@@ -546,86 +735,85 @@ class Worksheet:
             raise Feature(self.name, "註解／註解框", region).error("註解與 VML 註解框的座標未能一一對應。")
 
     def _inspect_table(self, part, feature):
-        root = self.package.xml(part, feature)
-        ref = root.get("ref", "")
-        if root.tag != f"{{{MAIN}}}table" or not ref:
+        document = self.package.xml(part, feature, dom=True)
+        root = document.documentElement
+        ref = root.getAttribute("ref")
+        if root.namespaceURI != MAIN or root.localName != "table" or not ref:
             raise feature.error("Excel 表格 XML 結構無效。")
-        kind = f"{feature.kind}「{root.get('displayName', '')}」"
-        feature = Feature(self.name, kind, ref)
-        end = self.reserve(ref, feature)
-        self.limit(kind, ref, "插欄可能改變表格範圍與結構化參照。", right=end)
-        for formula in root.findall(f".//{{{MAIN}}}calculatedColumnFormula") + root.findall(f".//{{{MAIN}}}totalsRowFormula"):
-            self.limit(kind, ref, "無法安全更新表格公式的參照。", workbook_level=True)
-            self.package.inspect_formula(formula.text or "", feature, self.name)
+        feature = Feature(self.name, f"表格「{root.getAttribute('displayName')}」", ref)
+        self.reserve(ref, feature)
+        table_columns = first(root, "tableColumns")
+        columns = node_children(table_columns, "tableColumn") if table_columns else []
+        start, _, end, _ = bounds(ref)
+        ids = [column.getAttribute("id") for column in columns]
+        names = [column.getAttribute("name").casefold() for column in columns]
+        if (len(columns) != end - start + 1 or len(set(ids)) != len(ids)
+                or len(set(names)) != len(names) or not all(names)
+                or not all(item.isdigit() and 0 < int(item) <= 4294967295 for item in ids)):
+            raise feature.error("表格欄數或欄位識別碼不一致。")
+        if self.package.relationships(part, feature) or first(root, "extLst") is not None:
+            raise feature.error("無法確認表格的額外元件或擴充相依性。")
+        self.tables[part] = document, feature, table_columns, columns
+        for tag in ("calculatedColumnFormula", "totalsRowFormula"):
+            for formula in root.getElementsByTagNameNS(MAIN, tag):
+                self.package.register_formula(part, formula, self.name, feature)
 
     def _inspect_drawing(self, part, feature):
         package = self.package
-        root = package.xml(part, feature)
+        document = package.xml(part, feature, dom=True)
+        root = document.documentElement
         relations = package.relationships(part, feature)
-        used = set()
-        if root.tag != f"{{{DRAWING}}}wsDr":
+        if root.namespaceURI != DRAWING or root.localName != "wsDr":
             raise feature.error("繪圖 XML 結構無效。")
-        for anchor in root:
-            start = self._drawing_marker(anchor, "from")
-            end = self._drawing_marker(anchor, "to")
-            # 只有明確的雙儲存格錨點能確認右界。
-            region = f"{start}:{end}" if start and end else (start or "整張工作表")
-            bounded = anchor.tag == f"{{{DRAWING}}}twoCellAnchor" and start and end
-            content = [node for node in anchor if node.tag.split("}")[-1] not in
-                       ("from", "to", "pos", "ext", "clientData")]
-            if len(content) != 1:
-                raise Feature(self.name, "繪圖物件", region).error("無法辨識繪圖錨點中的元件。")
-            item, = content
-            is_picture = item.tag == f"{{{DRAWING}}}pic"
-            kind = "圖片" if is_picture else "圖表"
-            feature = Feature(self.name, kind, region)
-            if not bounded:
-                self.append_issues.append(feature.error("錨點未提供可確認的右側儲存格，無法選擇安全的最右側位置。"))
-                self.limit(kind, region, "無法確認插欄是否會改變圖片或圖表的錨點。")
-            else:
-                self.limit(kind, region, "插欄會改變圖片或圖表的錨點。", right=self.reserve(end, feature))
-            if is_picture:
-                links = [node for node in item.iter()
-                         if node.get(f"{{{OFFICE}}}embed") or node.get(f"{{{OFFICE}}}link")]
-                ids = [node.get(f"{{{OFFICE}}}embed") for node in links]
-                expected = "image"
-            elif item.tag == f"{{{DRAWING}}}graphicFrame":
-                ids = [node.get(f"{{{OFFICE}}}id") for node in item.iter(f"{{{CHART}}}chart")]
-                expected = "chart"
-            else:
-                raise feature.error("此繪圖含無法安全處理的形狀或控制項。")
-            if len(ids) != 1 or ids[0] not in relations or relations[ids[0]].type != OFFICE + "/" + expected:
-                raise feature.error("無法確認繪圖的內部圖片或圖表關聯。")
-            target = package.target(part, relations[ids[0]], feature)
-            used.add(ids[0])
-            if expected == "image":
-                extension = posixpath.splitext(target)[1].lstrip(".").lower()
-                media_type = package.content_types.get(target, package.default_types.get(extension, ""))
-                if not media_type.startswith("image/"):
-                    raise feature.error("圖片關聯目標未宣告有效的圖片內容類型。")
-            else:
-                chart = package.xml(target, feature)
-                if chart.tag != f"{{{CHART}}}chartSpace":
-                    raise feature.error("圖表 XML 結構無效。")
-                if package.relationships(target, feature):
-                    raise feature.error("圖表含額外關聯，無法確認完整保留。")
-                for formula in chart.iter(f"{{{CHART}}}f"):
-                    self.limit(kind, region, "無法安全更新圖表的資料來源參照。", workbook_level=True)
-                    package.inspect_formula(formula.text or "", feature, self.name)
-        if used != set(relations):
-            raise feature.error("繪圖含未辨識的額外關聯。")
-
-    @staticmethod
-    def _drawing_marker(anchor, name):
-        marker = anchor.find(f"{{{DRAWING}}}{name}")
-        if marker is None:
-            return ""
-        try:
-            column = 1 + int(marker.findtext(f"{{{DRAWING}}}col"))
-            row = 1 + int(marker.findtext(f"{{{DRAWING}}}row"))
-            return coordinate(column, row) if 1 <= column <= MAX_COLUMN and 1 <= row <= MAX_ROW else ""
-        except (TypeError, ValueError):
-            return ""
+        anchors = []
+        for anchor in node_children(root):
+            a = first(anchor, "from", DRAWING)
+            b = first(anchor, "to", DRAWING)
+            kind = anchor.localName
+            if anchor.namespaceURI != DRAWING or kind not in ("oneCellAnchor", "twoCellAnchor", "absoluteAnchor"):
+                raise feature.error("無法確認繪圖錨點。")
+            if kind != "absoluteAnchor" and (a is None or (kind == "twoCellAnchor") != (b is not None)):
+                raise feature.error("繪圖錨點缺少必要座標。")
+            markers = []
+            for marker in (a, b):
+                if marker is None:
+                    continue
+                try:
+                    col = first(marker, "col", DRAWING)
+                    row = first(marker, "row", DRAWING)
+                    region = coordinate(int(xml_text(col)) + 1, int(xml_text(row)) + 1)
+                    bounds(region)
+                    markers.append((col, region))
+                except (ValueError, AttributeError):
+                    raise feature.error("繪圖錨點的欄列座標無效。") from None
+            region = ":".join(ref for _, ref in markers) or "固定頁面位置"
+            edit_mode = anchor.getAttribute("editAs") or "twoCell"
+            for _, ref in markers:
+                self.reserve(ref, Feature(self.name, "圖片或圖表", region))
+            anchors.append((markers, edit_mode, Feature(self.name, "圖片或圖表", region)))
+        self.drawings[part] = document, anchors
+        for relation in relations.values():
+            item = feature.at_relation(relation.kind)
+            if relation.kind == "hyperlink" and relation.mode == "External":
+                package.check_external(relation.target, item)
+                continue
+            target = package.target(part, relation, item)
+            if relation.type == OFFICE + "/image" and package.media_type(target).startswith("image/"):
+                continue
+            if relation.type != OFFICE + "/chart":
+                raise item.error("無法確認繪圖附屬元件的欄位相依性。")
+            chart = package.xml(target, item, dom=True)
+            plot = chart.documentElement
+            if plot.namespaceURI != CHART or plot.localName != "chartSpace":
+                raise item.error("圖表 XML 結構無效。")
+            package.preserve(target, package.relationships(target, item), item, compatible=passive_part)
+            for formula in plot.getElementsByTagNameNS(CHART, "f"):
+                package.register_formula(target, formula, self.name, item)
+        for element in root.getElementsByTagName("*"):
+            for attr in ("id", "embed", "link"):
+                rel_id = element.getAttributeNS(OFFICE, attr)
+                if rel_id and rel_id not in relations:
+                    raise feature.error("繪圖物件引用的關聯不存在。")
 
     def _inspect_comments(self, part, feature):
         document = self.package.xml(part, feature, dom=True)
@@ -665,20 +853,10 @@ class Worksheet:
             self.base_right = max(self.base_right, column, coords[4] + 1 if coords else 0)
         self.vml_parts[part] = document, notes
 
-    def plan(self, jobs, append, reference_right):
-        if append:
-            if self.append_issues:
-                raise self.append_issues[0]
-            right = max(self.base_right, reference_right, *(job[0].column for job in jobs))
-            if right + len(jobs) > MAX_COLUMN:
-                raise Feature(self.name, "既有欄位或相依參照", f"A:{get_column_letter(right)}").error(
-                    "保留原有範圍後，最右側沒有足夠的 Excel 欄位。")
-            return ColumnPlan(jobs, destinations=list(range(right + 1, right + len(jobs) + 1)))
-
+    def plan(self, jobs):
+        if not jobs:
+            return ColumnPlan([])
         plan = ColumnPlan(jobs, tuple(sorted(job[0].column + 1 for job in jobs)))
-        for end, error in self.insert_issues:
-            if end is None or end >= plan.insertions[0]:
-                raise error
         right = max(self.base_right, *(job[0].column for job in jobs))
         if plan.shift(right) > MAX_COLUMN or right + len(jobs) > MAX_COLUMN:
             raise Feature(self.name, "欄位容量", f"A:{get_column_letter(right)}").error("插入後超出 Excel 欄位上限。")
@@ -694,11 +872,142 @@ class Worksheet:
                     raise Feature(self.name, "超連結", ref).error("插欄會拆開跨欄的超連結範圍。")
         return plan
 
+    def _shift_range(self, ref, plan):
+        return shift_range(ref, plan, Feature(self.name, "儲存格或範圍", ref))
+
+    def _rewrite_filter(self, node, plan, feature):
+        ref = node.getAttribute("ref")
+        if ref:
+            left, _, right, _ = bounds(ref)
+            for column in node_children(node, "filterColumn"):
+                offset = column.getAttribute("colId")
+                if not offset.isdigit() or int(offset) > right - left:
+                    raise feature.error("篩選欄位索引超出範圍。")
+                column.setAttribute("colId", str(plan.shift(left + int(offset)) - plan.shift(left)))
+            node.setAttribute("ref", shift_range(ref, plan, feature))
+        for tag in ("sortState", "sortCondition"):
+            for child in node.getElementsByTagNameNS(MAIN, tag):
+                ref = child.getAttribute("ref")
+                if ref:
+                    child.setAttribute("ref", shift_range(ref, plan, feature))
+
+    def _rewrite_tables(self, plan, result_cells, validate_text):
+        changes = {}
+        for part, (document, feature, table_columns, columns) in self.tables.items():
+            root = document.documentElement
+            left, top, right, _ = bounds(feature.region)
+            new_left, new_right = plan.shift(left), plan.shift(right)
+            if new_left == left and new_right == right:
+                continue
+            original = {plan.shift(col): node for col, node in enumerate(columns, left)}
+            names = {node.getAttribute("name").casefold() for node in columns}
+            next_id = max(int(node.getAttribute("id")) for node in columns)
+            header_count = root.getAttribute("headerRowCount") or "1"
+            if header_count not in ("0", "1"):
+                raise feature.error("無法確認表格標題列。")
+            for job, dest in zip(plan.jobs, plan.destinations):
+                if not new_left < dest <= new_right:
+                    continue
+                scan, header, create_header = job
+                intended = result_cells.get(top, {}).get(dest)
+                if header_count == "1" and intended and scan.start_row <= top:
+                    raise feature.error("轉換結果落在表格標題列，無法同時保留資料和標題。")
+                label = intended[1] if header_count == "1" and intended else (
+                    header if create_header and header else "轉換結果"
+                )
+                if label.casefold() in names:
+                    if header_count == "1" and intended:
+                        raise feature.error(f"新增結果標題「{label}」與表格欄名重複。")
+                    label = self._unique_table_label(label, names)
+                names.add(label.casefold())
+                validate_text(label)
+                if header_count == "1":
+                    result_cells[top][dest] = (scan.column, label)
+                next_id += 1
+                if next_id > 4294967295:
+                    raise feature.error("表格欄位識別碼已達上限。")
+                column = make_element(table_columns, "tableColumn")
+                column.setAttribute("id", str(next_id))
+                column.setAttribute("name", label)
+                original[dest] = column
+            if len(original) != new_right - new_left + 1:
+                raise feature.error("無法對齊新增欄位與表格欄位。")
+            for column in columns:
+                table_columns.removeChild(column)
+            before = next(iter(node_children(table_columns)), None)
+            for _, column in sorted(original.items()):
+                table_columns.insertBefore(column, before)
+            table_columns.setAttribute("count", str(len(original)))
+            root.setAttribute("ref", shift_range(feature.region, plan, feature))
+            for item in node_children(root, "autoFilter"):
+                self._rewrite_filter(item, plan, feature)
+            for item in node_children(root, "sortState"):
+                self._rewrite_filter(item, plan, feature)
+            changes[part] = serialize(document)
+        return changes
+
     @staticmethod
-    def _shift_range(ref, plan):
-        start, top, end, bottom = bounds(ref)
-        first_cell = coordinate(plan.shift(start), top)
-        return first_cell if start == end and top == bottom else first_cell + ":" + coordinate(plan.shift(end), bottom)
+    def _unique_table_label(label, names):
+        original, index = label, 2
+        while label.casefold() in names:
+            label = f"{original} {index}"
+            index += 1
+        return label
+
+    def _rewrite_positions(self, plan):
+        tags = {
+            "mergeCell": ("ref",), "ignoredError": ("sqref",), "conditionalFormatting": ("sqref",),
+            "dataValidation": ("sqref",), "sheetView": ("topLeftCell",),
+            "selection": ("activeCell", "sqref"), "pane": ("topLeftCell",),
+        }
+        for tag, attrs in tags.items():
+            for element in self.root.getElementsByTagNameNS(MAIN, tag):
+                for attr in attrs:
+                    refs = element.getAttribute(attr)
+                    if not refs:
+                        continue
+                    if tag == "mergeCell":
+                        start, _, end, _ = bounds(refs)
+                        if plan.shift(start) - start != plan.shift(end) - end:
+                            raise Feature(self.name, "合併儲存格", refs).error("插欄會穿過合併範圍。")
+                    element.setAttribute(attr, " ".join(self._shift_range(ref, plan) for ref in refs.split()))
+        for pane in self.root.getElementsByTagNameNS(MAIN, "pane"):
+            if pane.getAttribute("state") in ("frozen", "frozenSplit") and pane.hasAttribute("xSplit"):
+                count = int(float(pane.getAttribute("xSplit")))
+                pane.setAttribute("xSplit", str(plan.shift(count)))
+        for tag in ("autoFilter", "sortState"):
+            for node in node_children(self.root, tag):
+                self._rewrite_filter(node, plan, Feature(self.name, "篩選／排序", node.getAttribute("ref")))
+        for tag in ("rowBreaks", "colBreaks"):
+            for section in node_children(self.root, tag):
+                for item in node_children(section, "brk"):
+                    if tag == "rowBreaks":
+                        for attr in ("min", "max"):
+                            if item.hasAttribute(attr):
+                                column = int(item.getAttribute(attr))
+                                if column < MAX_COLUMN - 1:
+                                    item.setAttribute(attr, str(plan.shift(column + 1) - 1))
+                    else:
+                        column = int(item.getAttribute("id"))
+                        item.setAttribute("id", str(plan.shift(column)))
+
+    def _rewrite_drawings(self, plan):
+        changes = {}
+        for part, (document, anchors) in self.drawings.items():
+            changed = False
+            for markers, mode, feature in anchors:
+                shifts = [plan.shift(column) - column for _, ref in markers for column in (bounds(ref)[0],)]
+                if mode == "absolute" and any(shifts):
+                    raise feature.error("以兩個儲存格表示的固定繪圖在插欄後無法保持精確像素位置。")
+                if mode == "oneCell" and len(set(shifts)) > 1:
+                    raise feature.error("插欄穿過固定大小的繪圖，無法保持精確寬度。")
+                for (node, _), delta in zip(markers, shifts):
+                    if delta:
+                        set_xml_text(node, int(xml_text(node)) + delta)
+                        changed = True
+            if changed:
+                changes[part] = serialize(document)
+        return changes
 
     def rewrite(self, plan, validate_text):
         rows = self.rows
@@ -722,6 +1031,10 @@ class Worksheet:
                 original = cells.get(scan.column)
                 if original is not None and original.hasAttribute("s"):
                     result_cells[row].setdefault(dest, (scan.column, ""))
+
+        changes = self._rewrite_tables(plan, result_cells, validate_text)
+        self._rewrite_positions(plan)
+        changes.update(self._rewrite_drawings(plan))
 
         for row in sorted(set(rows) | set(result_cells)):
             row_node, originals = rows.get(row, (None, {}))
@@ -798,18 +1111,10 @@ class Worksheet:
             for _, node in sorted(mapped.items()):
                 self.columns.appendChild(node)
 
-        changes = {}
         if plan.insertions:
             if self.hyperlinks:
                 for link in node_children(self.hyperlinks, "hyperlink"):
                     link.setAttribute("ref", self._shift_range(link.getAttribute("ref"), plan))
-            for view in node_children(first(self.root, "sheetViews"), "sheetView") if first(self.root, "sheetViews") else []:
-                for selection in node_children(view, "selection"):
-                    if selection.hasAttribute("activeCell"):
-                        selection.setAttribute("activeCell", self._shift_range(selection.getAttribute("activeCell"), plan))
-                    if selection.hasAttribute("sqref"):
-                        selection.setAttribute("sqref", " ".join(self._shift_range(ref, plan)
-                                                                 for ref in selection.getAttribute("sqref").split()))
             for part, (document, notes) in self.comment_parts.items():
                 for note in notes:
                     note.setAttribute("ref", self._shift_range(note.getAttribute("ref"), plan))
