@@ -2,6 +2,7 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 chcp 65001 >nul 2>nul
+set "PYTHONIOENCODING=utf-8"
 color 07
 cls
 echo ========================================
@@ -19,7 +20,7 @@ if not defined PYTHON_CMD (
 
 if not defined PYTHON_CMD (
     echo [FAILED] Python was not found. Please install Python 3.13 or a compatible version.
-    >>"build_log.txt" echo [%DATE% %TIME%] [FAILED] Python was not found.
+    cmd /d /a /c "echo [FAILED] Python was not found." >>"build_log.txt"
     echo.
     pause
     exit /b 1
