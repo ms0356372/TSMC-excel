@@ -42,6 +42,7 @@ class DesktopWorkflow(unittest.TestCase):
 
     def cancel_callbacks(self):
         self.window._close_previews()
+        self.window.source_preview.stop_loading()
         if self.window.save_id is not None:
             self.root.after_cancel(self.window.save_id)
 
@@ -58,31 +59,21 @@ class DesktopWorkflow(unittest.TestCase):
         tree = self.window.rule_tree
         x, y, _, height = tree.bbox("1")
         self.assertTrue(tree.bind("<Double-1>"))
-        captured = {}
-
-        def edit_modal():
-            dialog = self.root.grab_current()
-            captured["title"] = dialog.title()
-            captured["values"] = {key: entry.get() for key, entry in dialog.entries.items()}
-            dialog.entries["target"].delete(0, "end")
-            dialog.entries["target"].insert(0, "噪音檢查")
-            dialog.ok()
-
-        self.root.after(50, edit_modal)
         self.window._double(SimpleNamespace(x=x + 10, y=y + height // 2), tree, self.window.edit_rule)
-        self.assertEqual(captured, {"title": "修改規則", "values": {"source": "02", "target": "噪音"}})
+        dialog = self.window.rule_dialog
+        self.assertEqual(dialog.title(), "修改規則")
+        self.assertEqual({key: entry.get() for key, entry in dialog.entries.items()},
+                         {"source": "02", "target": "噪音"})
+        dialog.entries["target"].delete(0, "end")
+        dialog.entries["target"].insert(0, "噪音檢查")
+        dialog.ok()
         self.assertEqual(self.window.rules[1], {"source": "02", "target": "噪音檢查"})
 
-        def cancel_add():
-            dialog = self.root.grab_current()
-            captured["blank"] = [entry.get() for entry in dialog.entries.values()]
-            captured["bindings"] = bool(dialog.bind("<Escape>") and dialog.bind("<Return>"))
-            dialog.cancel()
-
-        self.root.after(50, cancel_add)
         self.window.add_rule()
-        self.assertEqual(captured["blank"], ["", ""])
-        self.assertTrue(captured["bindings"])
+        dialog = self.window.rule_dialog
+        self.assertEqual([entry.get() for entry in dialog.entries.values()], ["", ""])
+        self.assertTrue(dialog.bind("<Escape>") and dialog.bind("<Return>"))
+        dialog.cancel()
 
         self.window.editor["input_delimiter"].set("；")
         self.window.editor["input_enabled"].set(False)
@@ -177,3 +168,124 @@ class DesktopWorkflow(unittest.TestCase):
             self.assertEqual(result.active["F6"].value, "噪音")
         finally:
             result.close()
+
+    def workbook_with_source_data(self, filename):
+        path = self.folder / filename
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "原始工作表"
+        sheet["A1"] = "02"
+        sheet["B2"] = 2
+        sheet["B2"].number_format = "00"
+        sheet["C3"] = "第一行\n第二行"
+        sheet["J4"] = "特殊作業"
+        book.create_sheet("下一張")["A1"] = "另一張的資料"
+        book.save(path)
+        book.close()
+        return path
+
+    def import_by_browse(self, path):
+        with patch("gui.filedialog.askopenfilename", return_value=str(path)):
+            self.window.browse()
+        preview = self.window.source_preview
+        self.wait_until(lambda: self.window.session.path == path and preview.request is None)
+        return preview
+
+    def drop_event(self, *paths):
+        # 用 Tcl 產生與 TkDND 相同的清單格式，包括括號與空格的轉義。
+        data = self.root.tk.call("format", "%s", self.root.tk.call("list", *map(str, paths)))
+        return SimpleNamespace(widget=self.root, data=data)
+
+    def test_browse_drop_and_unsaved_tasks_use_same_import(self):
+        path = self.workbook_with_source_data("健檢 資料 [A] {甲} & 100%.xlsx")
+        other = self.workbook_with_source_data("其他 資料 [B] {乙}.xlsm")
+        self.assertTrue(self.root.tk.call("package", "present", "tkdnd"))
+        preview = self.import_by_browse(path)
+        self.assertEqual(preview.data[1][1], "02")
+        self.assertEqual(self.window.sheet_combo.cget("values"), ("原始工作表", "下一張"))
+        self.window.session.tasks.append(SimpleNamespace(result=object()))
+        with patch("gui.messagebox.askyesno", return_value=False) as confirm:
+            self.assertEqual(self.window._drop_excel(self.drop_event(other)), "refuse_drop")
+            confirm.assert_called_once()
+        self.assertEqual(self.window.session.path, path)
+        self.assertEqual(len(self.window.session.tasks), 1)
+        with patch("gui.messagebox.askyesno", return_value=True):
+            self.assertEqual(self.window._drop_excel(self.drop_event(other)), "copy")
+        self.wait_until(lambda: self.window.session.path == other and preview.request is None)
+        self.assertEqual(preview.data[4][10], "特殊作業")
+        self.assertFalse(self.window.session.tasks)
+        with patch("gui.messagebox.showerror") as error:
+            self.assertEqual(self.window._drop_excel(self.drop_event(self.folder / "說明.txt")), "refuse_drop")
+            self.assertIn("只支援 .xlsx 與 .xlsm", error.call_args.args[1])
+            self.assertEqual(self.window._drop_excel(self.drop_event(path, other)), "refuse_drop")
+            self.assertIn("一次拖曳一個", error.call_args.args[1])
+        self.assertEqual(self.window.session.path, other)
+
+    def click_source(self, preview, row, column):
+        x = preview.GUTTER + preview.column_start(column) - preview.x + 8
+        y = preview.HEADER + (row - 1) * preview.ROW_HEIGHT - preview.y + 8
+        preview.canvas.event_generate("<Button-1>", x=x, y=y)
+        self.root.update_idletasks()
+
+    def test_source_grid_coordinates_width_copy_and_start_pick(self):
+        path = self.workbook_with_source_data("預覽.xlsx")
+        original = path.read_bytes()
+        preview = self.import_by_browse(path)
+        self.root.update_idletasks()
+        titles = [preview.canvas.itemcget(item, "text") for item in preview.canvas.find_all()
+                  if preview.canvas.type(item) == "text"]
+        self.assertIn("A", titles)
+        self.assertIn("1", titles)
+        self.click_source(preview, 2, 2)
+        self.assertEqual(preview.coordinate.get(), "選取位置 B2")
+        self.assertEqual(preview.detail.get("1.0", "end-1c"), "02")
+        preview.canvas.focus_force()
+        preview.canvas.event_generate("<Control-KeyPress-c>")
+        self.assertEqual(self.root.clipboard_get(), "02")
+        self.assertEqual(self.window.editor["start_cell"].get(), "E4")
+
+        edge = preview.GUTTER + preview.COLUMN_WIDTH
+        preview.canvas.event_generate("<Button-1>", x=edge, y=12)
+        preview.canvas.event_generate("<B1-Motion>", x=edge+38, y=12)
+        preview.canvas.event_generate("<ButtonRelease-1>", x=edge+38, y=12)
+        self.assertEqual(preview.widths[1], preview.COLUMN_WIDTH + 38)
+
+        preview.scroll("x", "scroll", 9, "units")
+        self.root.update_idletasks()
+        self.window.start_entry.event_generate("<Button-1>", x=5, y=5)
+        self.click_source(preview, 4, 10)
+        self.assertEqual(preview.detail.get("1.0", "end-1c"), "特殊作業")
+        self.assertEqual(self.window.editor["start_cell"].get(), "J4")
+        self.click_source(preview, 5, 10)
+        self.assertEqual(self.window.editor["start_cell"].get(), "J4")
+        self.window.start_entry.event_generate("<Button-1>", x=5, y=5)
+        self.window.sheet_var.set("下一張")
+        self.wait_until(lambda: preview.request is None)
+        self.click_source(preview, 1, 1)
+        self.assertEqual(preview.detail.get("1.0", "end-1c"), "另一張的資料")
+        self.assertEqual(self.window.editor["start_cell"].get(), "J4")
+        self.window.start_entry.event_generate("<Button-1>", x=5, y=5)
+        self.window.start_entry.focus_force()
+        self.window.start_entry.event_generate("<KeyPress-Right>")
+        self.window.editor["start_cell"].set("B7")
+        self.click_source(preview, 1, 2)
+        self.assertEqual(self.window.editor["start_cell"].get(), "B7")
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_rule_editor_allows_right_click_copy_and_paste(self):
+        preview = self.import_by_browse(self.workbook_with_source_data("規則.xlsx"))
+        self.window.add_rule()
+        self.root.update()
+        dialog = self.window.rule_dialog
+        self.assertIsNone(self.root.grab_current())
+        with patch.object(preview.menu, "tk_popup") as popup:
+            preview.canvas.event_generate("<Button-3>", x=preview.GUTTER+6, y=preview.HEADER+6)
+            popup.assert_called_once()
+        preview.menu.invoke(0)
+        entry = dialog.entries["source"]
+        entry.focus_force()
+        entry.event_generate("<<Paste>>")
+        self.assertEqual(entry.get(), "02")
+        self.assertEqual(preview.coordinate.get(), "選取位置 A1")
+        self.assertEqual(self.window.editor["start_cell"].get(), "E4")
+        dialog.cancel()

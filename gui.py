@@ -15,10 +15,12 @@ from config_manager import (
     template_payload, validate_settings, validate_task_config, validate_name, write_json,
 )
 from conversion_tasks import DONE, FAILED, RUNNING, TaskSession, workbook_digest
-from excel_processor import get_sheet_names, has_vba
+from excel_processor import check_extension, get_sheet_names, has_vba
+from file_drop import dropped_path, register_file_drop
 from preview_window import PreviewWindow, scroll_table, scroll_text
 from rule_manager import export_rules, import_rules
 from self_check import run_self_check
+from source_preview import SourcePreview
 from user_help import HELP_TEXT
 from version import APP_NAME, APP_VERSION
 
@@ -28,36 +30,42 @@ NO_TEMPLATE = "（未選擇模板）"
 UNKNOWN_LABELS = {"keep": "保留原始字串", "ignore": "忽略未知代碼"}
 
 
-class RuleDialog(simpledialog.Dialog):
-    def __init__(self, parent, existing=None, apply_rule=None):
-        self.existing = existing or {"source": "", "target": ""}
+class RuleDialog(tk.Toplevel):
+    def __init__(self, parent, anchor, existing, apply_rule):
+        super().__init__(parent)
+        self.title("修改規則" if existing else "新增規則")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
         self.apply_rule = apply_rule
-        super().__init__(parent, "修改規則" if existing else "新增規則")
-
-    def body(self, frame):
+        existing = existing or {"source": "", "target": ""}
+        body = ttk.Frame(self, padding=8)
+        body.pack()
         self.entries = {}
         for row, (key, label) in enumerate((("source", "原始值"), ("target", "轉換值"))):
-            ttk.Label(frame, text=label).grid(row=row, column=0, padx=6, pady=5)
-            entry = ttk.Entry(frame, width=36)
+            ttk.Label(body, text=label).grid(row=row, column=0, padx=6, pady=5)
+            entry = ttk.Entry(body, width=32)
             entry.grid(row=row, column=1, padx=6, pady=5)
-            entry.insert(0, self.existing[key])
+            entry.insert(0, existing[key])
             self.entries[key] = entry
-        return self.entries["source"]
-
-    def buttonbox(self):
-        frame = ttk.Frame(self, padding=(0, 0, 0, 8))
-        ttk.Button(frame, text="確定", command=self.ok).pack(side="left", padx=4)
-        ttk.Button(frame, text="取消", command=self.cancel).pack(side="left", padx=4)
-        frame.pack()
+        buttons = ttk.Frame(self, padding=(0, 0, 0, 8))
+        ttk.Button(buttons, text="確定", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(buttons, text="取消", command=self.cancel).pack(side="left", padx=4)
+        buttons.pack()
         self.bind("<Return>", self.ok)
         self.bind("<Escape>", self.cancel)
+        self.geometry(f"+{anchor.winfo_rootx() + 16}+{anchor.winfo_rooty() + 90}")
+        self.entries["source"].focus_set()
 
-    def validate(self):
+    def ok(self, _event=None):
         pair = {key: entry.get().strip() for key, entry in self.entries.items()}
         if not all(pair.values()):
             messagebox.showwarning("規則錯誤", "原始值與轉換值不可空白", parent=self)
-            return False
-        return self.apply_rule(pair, self)
+        elif self.apply_rule(pair, self):
+            self.destroy()
+
+    def cancel(self, _event=None):
+        self.destroy()
 
 
 class MainWindow:
@@ -72,12 +80,14 @@ class MainWindow:
         self.previews = {}
         self.save_id = None
         self.help_window = None
+        self.rule_dialog = None
+        self.picking_start = False
         self.rules = deepcopy(self.config["rules"])
         self.scratch = validate_settings(self.config, validate_input=False)
         self.active_template = self.config["active_template"]
         root.title(f"{APP_NAME} v{APP_VERSION}")
-        root.geometry("1040x725")
-        root.minsize(850, 615)
+        root.geometry("1230x735")
+        root.minsize(1010, 650)
 
         self.file_var = tk.StringVar(root)
         self.sheet_var = tk.StringVar(root, value=self.config["last_sheet"])
@@ -97,10 +107,13 @@ class MainWindow:
         self._sync_delimiters()
         for variable in (*self.editor.values(), self.sheet_var):
             variable.trace_add("write", self._settings_changed)
+        self.sheet_var.trace_add("write", self._show_source_sheet)
+        root.bind("<Button-1>", self._cancel_pick_on_other_click, add="+")
+        root.bind("<Escape>", self._disarm_start, add="+")
         root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _section(self, title, row):
-        frame = ttk.LabelFrame(self.root, text=title, padding=7)
+        frame = ttk.LabelFrame(self.options, text=title, padding=7)
         frame.grid(row=row, column=0, sticky="ew", padx=12, pady=3)
         return frame
 
@@ -110,45 +123,67 @@ class MainWindow:
         return button
 
     def _layout(self):
-        root = self.root
+        panes = tk.PanedWindow(self.root, orient="horizontal", sashwidth=7, borderwidth=0)
+        panes.pack(fill="both", expand=True, padx=8, pady=6)
+        self.source_preview = SourcePreview(panes, self._source_selected, self._disarm_start)
+        self.options = root = ttk.Frame(panes, width=740)
+        panes.add(self.source_preview, minsize=275, width=440, stretch="always")
+        panes.add(root, minsize=720, stretch="always")
         root.columnconfigure(0, weight=1)
         root.rowconfigure(4, weight=1)
-        toolbar = ttk.Frame(root, padding=(12, 7, 8, 1))
+        toolbar = ttk.Frame(root, padding=(12, 3, 8, 1))
         toolbar.grid(row=0, column=0, sticky="ew")
         self._button(toolbar, "？使用說明", self.show_help, side="right")
 
         source = self._section("A. Excel 檔案", 1)
         source.columnconfigure(1, weight=1)
-        ttk.Label(source, text="Excel").grid(row=0, column=0, padx=(0, 6))
-        ttk.Entry(source, textvariable=self.file_var, state="readonly").grid(row=0, column=1, sticky="ew")
-        ttk.Button(source, text="瀏覽…", command=lambda: self._action(self.browse)).grid(row=0, column=2, padx=5)
+        file_label = ttk.Label(source, text="Excel")
+        file_label.grid(row=0, column=0, padx=(0, 6))
+        path_entry = ttk.Entry(source, textvariable=self.file_var, state="readonly")
+        path_entry.grid(row=0, column=1, sticky="ew")
+        browse = ttk.Button(source, text="瀏覽…", command=lambda: self._action(self.browse))
+        browse.grid(row=0, column=2, padx=5)
+        drop_hint = ttk.Label(source, text="可將 .xlsx 或 .xlsm 拖曳至此")
+        drop_hint.grid(row=1, column=1, sticky="w", pady=(4, 0))
+        try:
+            register_file_drop(self.root, (source, file_label, path_entry, browse, drop_hint), self._drop_excel)
+        except (RuntimeError, tk.TclError):
+            drop_hint.configure(text="無法啟用拖曳，請使用「瀏覽」。")
+
         line = ttk.Frame(source)
-        line.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        line.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0))
         ttk.Label(line, text="工作表").pack(side="left")
-        self.sheet_combo = ttk.Combobox(line, textvariable=self.sheet_var, state="readonly", width=20)
-        self.sheet_combo.pack(side="left", padx=(5, 14))
+        self.sheet_combo = ttk.Combobox(line, textvariable=self.sheet_var, state="readonly", width=14)
+        self.sheet_combo.pack(side="left", padx=(5, 10))
         ttk.Label(line, text="開始儲存格").pack(side="left")
-        ttk.Entry(line, textvariable=self.editor["start_cell"], width=10).pack(side="left", padx=(5, 14))
+        self.start_entry = ttk.Entry(line, textvariable=self.editor["start_cell"], width=8)
+        self.start_entry.pack(side="left", padx=(5, 10))
+        self.start_entry.bind("<Button-1>", self._arm_start)
+        self.start_entry.bind("<KeyPress>", self._disarm_start)
         ttk.Checkbutton(line, text="建立結果欄標題", variable=self.editor["create_header"]).pack(side="left")
-        ttk.Entry(line, textvariable=self.editor["result_header"], width=26).pack(side="left", padx=5)
+        ttk.Entry(line, textvariable=self.editor["result_header"], width=16).pack(side="left", fill="x", expand=True, padx=4)
 
         templates = self._section("B. 設定模板", 2)
-        self.template_combo = ttk.Combobox(templates, textvariable=self.template_var, state="readonly", width=28)
+        self.template_combo = ttk.Combobox(templates, textvariable=self.template_var, state="readonly", width=21)
         self.template_combo.pack(side="left", padx=(0, 6))
         self.template_combo.bind("<<ComboboxSelected>>", self._template_selected)
         self.manage_templates = self._button(templates, "管理模板", self.open_templates)
         self.update_template = self._button(templates, "儲存目前模板", self.save_active_template)
 
         strings = self._section("C. 字串設定", 3)
+        separators = ttk.Frame(strings)
+        separators.pack(fill="x")
         self.delimiter_entries = {}
         for key, label in (("input", "輸入分隔符"), ("output", "輸出分隔符")):
-            ttk.Checkbutton(strings, text=label, variable=self.editor[key + "_enabled"]).pack(side="left")
-            entry = ttk.Entry(strings, textvariable=self.editor[key + "_delimiter"], width=7)
-            entry.pack(side="left", padx=(3, 14))
+            ttk.Checkbutton(separators, text=label, variable=self.editor[key + "_enabled"]).pack(side="left")
+            entry = ttk.Entry(separators, textvariable=self.editor[key + "_delimiter"], width=7)
+            entry.pack(side="left", padx=(3, 8))
             self.delimiter_entries[key] = entry
-        ttk.Checkbutton(strings, text="移除重複項目", variable=self.editor["remove_duplicates"]).pack(side="left")
-        ttk.Label(strings, text="未知代碼").pack(side="left", padx=(14, 4))
-        ttk.Combobox(strings, textvariable=self.editor["unknown_behavior"], state="readonly",
+        ttk.Checkbutton(separators, text="移除重複項目", variable=self.editor["remove_duplicates"]).pack(side="left")
+        unknown_row = ttk.Frame(strings)
+        unknown_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(unknown_row, text="未知代碼").pack(side="left", padx=(0, 4))
+        ttk.Combobox(unknown_row, textvariable=self.editor["unknown_behavior"], state="readonly",
                      values=list(UNKNOWN_LABELS.values()), width=16).pack(side="left")
 
         self.tabs = ttk.Notebook(root)
@@ -179,13 +214,16 @@ class MainWindow:
         self.task_tree.bind("<Double-1>", lambda event: self._double(event, self.task_tree, self.edit_task))
         task_buttons = ttk.Frame(self.task_tab)
         task_buttons.pack(fill="x", pady=(5, 0))
+        task_files = ttk.Frame(self.task_tab)
+        task_files.pack(fill="x", pady=(4, 0))
         for label, command in (
             ("修改任務", self.edit_task), ("刪除", self.delete_task), ("清空", self.clear_tasks),
             ("上移", lambda: self.move_task(-1)), ("下移", lambda: self.move_task(1)),
-            ("預覽任務", self.preview_task), ("儲存任務配置", self.save_tasks),
-            ("載入任務配置", self.load_tasks),
+            ("預覽任務", self.preview_task),
         ):
             self._button(task_buttons, label, command)
+        self._button(task_files, "儲存任務配置", self.save_tasks)
+        self._button(task_files, "載入任務配置", self.load_tasks)
 
         output = self._section("F. 執行及輸出", 5)
         self.normal_actions = ttk.Frame(output)
@@ -208,6 +246,9 @@ class MainWindow:
         ttk.Label(progress_line, textvariable=self.status_var).pack(side="left")
 
     def _action(self, action, *, parent=None):
+        if self.rule_dialog is not None and self.rule_dialog.winfo_exists():
+            self.rule_dialog.lift()
+            return
         if self.busy:
             self.root.bell()
             return
@@ -277,16 +318,56 @@ class MainWindow:
         self.config["active_template"] = self.active_template
         save_config(self.config)
 
+    def _arm_start(self, _event):
+        self.picking_start = True
+
+    def _disarm_start(self, _event=None):
+        self.picking_start = False
+
+    def _cancel_pick_on_other_click(self, event):
+        if event.widget not in (self.start_entry, self.source_preview.canvas):
+            self._disarm_start()
+
+    def _source_selected(self, coordinate):
+        if self.picking_start and self.session.path is not None:
+            self._disarm_start()
+            self.editor["start_cell"].set(coordinate)
+
+    def _show_source_sheet(self, *_):
+        self._disarm_start()
+        path, digest, name = self.session.path, self.session.digest, self.sheet_var.get()
+        if path is None or name not in self.sheets:
+            return
+
+        def verify():
+            if workbook_digest(path) != digest:
+                raise ValueError("原始 Excel 已變更，請重新匯入")
+
+        self.source_preview.show_sheet(path, name, verify)
+
     def browse(self):
         self._require_no_edit()
         name = filedialog.askopenfilename(parent=self.root, filetypes=EXCEL_FILES)
-        if not name:
-            return
+        if name:
+            self._import_excel(name)
+
+    def _drop_excel(self, event):
+        if self.busy or (self.rule_dialog is not None and self.rule_dialog.winfo_exists()):
+            return "refuse_drop"
+        try:
+            return "copy" if self._import_excel(dropped_path(event)) else "refuse_drop"
+        except Exception as exc:
+            messagebox.showerror("無法匯入 Excel", str(exc), parent=self.root)
+            return "refuse_drop"
+
+    def _import_excel(self, name):
+        self._require_no_edit()
+        path = Path(name).absolute()
+        check_extension(path)
         if self.session.has_unexported and not messagebox.askyesno(
             "結果尚未輸出", "切換 Excel 會清除尚未輸出的暫存結果，是否繼續？", parent=self.root
         ):
-            return
-        path = Path(name).resolve()
+            return False
 
         def load(progress):
             digest = workbook_digest(path)
@@ -308,6 +389,7 @@ class MainWindow:
             self.status_var.set(f"已載入 {path.name}")
 
         self._background("正在讀取 Excel…", load, loaded)
+        return True
 
     def _refresh_rules(self, selected=None):
         self.rule_tree.delete(*self.rule_tree.get_children())
@@ -349,7 +431,12 @@ class MainWindow:
             self._settings_changed()
             return True
 
-        RuleDialog(self.root, self.rules[index] if index is not None else None, apply)
+        self._disarm_start()
+        if self.rule_dialog is None or not self.rule_dialog.winfo_exists():
+            existing = self.rules[index] if index is not None else None
+            self.rule_dialog = RuleDialog(self.root, self.options, existing, apply)
+        else:
+            self.rule_dialog.lift()
 
     def add_rule(self):
         self._rule_dialog()
