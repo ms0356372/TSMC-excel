@@ -1,12 +1,14 @@
 """啟動及打包後共用的自我檢查。"""
 from __future__ import annotations
 
+import sys
 import tempfile
 import traceback
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 from config_manager import get_app_dir, load_config
+from excel_com import ExcelApplication
 from excel_processor import transform_cell
 from logger import self_check_logging
 from version import APP_VERSION
@@ -29,6 +31,7 @@ def run_self_check(callback=None) -> list[dict[str, str]]:
         check("設定資料夾", lambda: _check_directory())
         check("設定檔", lambda: _check_config())
         check("Excel 模組", lambda: ("PASS", "openpyxl 正常"))
+        check("Microsoft Excel COM", _check_excel_com)
         check("核心轉換", lambda: _check_transform())
         check("寫入權限", lambda: _check_write())
         check("暫存 Excel 與中文", lambda: _check_excel())
@@ -42,6 +45,14 @@ def _check_directory():
 
 def _check_config():
     _, repaired = load_config(); return ("WARNING", "設定損壞，已備份並重建") if repaired else ("PASS", "正常")
+
+
+def _check_excel_com():
+    if sys.platform != "win32":
+        return "WARNING", "此平台可使用預覽及轉換，正式輸出需要 Windows 桌面版 Microsoft Excel。"
+    with ExcelApplication() as excel:
+        version = excel.app.Version
+    return "PASS", f"Microsoft Excel {version} 可啟動"
 
 
 def _check_transform():

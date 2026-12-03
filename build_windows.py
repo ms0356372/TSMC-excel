@@ -123,6 +123,9 @@ def build(check_only: bool = False) -> None:
     run([python, "-m", "pip", "install", "-r", "requirements.txt"], "套件安裝")
     run([python, "-c", "import openpyxl, PyInstaller, tkinterdnd2; "
          "print('openpyxl / PyInstaller / tkinterdnd2: PASS')"], "套件匯入")
+    if os.name == "nt":
+        run([python, "-c", "import pythoncom, pywintypes, win32com.client; print('pywin32: PASS')"],
+            "Excel COM 套件匯入")
     show("[4/9] 執行自動測試...")
     run([python, "-m", "unittest", "discover", "-v"], "自動測試")
     show("[5/9] 執行 Python Self Test...")
@@ -136,7 +139,9 @@ def build(check_only: bool = False) -> None:
     remove_old_outputs()
     show("[成功] 舊版輸出已清除")
     show("[7/9] 建立 EXE...")
-    run([python, "-m", "PyInstaller", "--onefile", "--windowed", "--clean", "--noconfirm", "--name", APP_NAME, "main.py"], "PyInstaller")
+    run([python, "-m", "PyInstaller", "--onefile", "--windowed", "--clean", "--noconfirm", "--name", APP_NAME,
+         "--hidden-import", "pythoncom", "--hidden-import", "pywintypes",
+         "--hidden-import", "win32com.client", "main.py"], "PyInstaller")
     show("[8/9] 檢查 EXE...")
     if not EXE_PATH.is_file() or EXE_PATH.stat().st_size == 0:
         raise BuildFailure(f"找不到有效 EXE：{EXE_PATH}")

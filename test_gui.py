@@ -15,6 +15,7 @@ from openpyxl import Workbook, load_workbook
 from config_manager import DEFAULT_SETTINGS
 from conversion_tasks import DONE, STALE
 from gui import MainWindow
+from test_excel_com_support import simulated_excel
 
 
 def descendants(widget):
@@ -167,7 +168,7 @@ class DesktopWorkflow(unittest.TestCase):
             self.assertFalse(destination.exists())
         with patch("gui.messagebox.askyesno", return_value=True) as confirm, \
                 patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
-                patch("gui.messagebox.showinfo"):
+                patch("gui.messagebox.showinfo"), simulated_excel():
             self.window.export()
             self.wait_until(lambda: not self.window.busy)
             confirm.assert_called_once()
@@ -377,7 +378,7 @@ class DesktopWorkflow(unittest.TestCase):
 
         with patch("gui.filedialog.asksaveasfilename", return_value=str(destination)), \
                 patch("gui.messagebox.askyesno") as confirmation, \
-                patch("gui.messagebox.showerror") as error, patch("gui.messagebox.showinfo"):
+                patch("gui.messagebox.showerror") as error, patch("gui.messagebox.showinfo"), simulated_excel():
             self.window.export()
             self.wait_until(lambda: not self.window.busy)
             confirmation.assert_not_called()

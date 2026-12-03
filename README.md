@@ -1,10 +1,10 @@
-# Excel 整理分析工具 V1.1.5
+# Excel 整理分析工具 V1.2.0
 
-使用 Python、Tkinter／ttk 與 openpyxl 的繁體中文桌面工具。可從同一份 Excel 建立多筆轉換任務、檢查每筆資料的辨識過程，再統一另存活頁簿。支援 `.xlsx` 與 `.xlsm`。執行轉換不需要 Microsoft Excel。
+使用 Python、Tkinter／ttk 與 openpyxl 的繁體中文桌面工具。可從同一份 Excel 建立多筆轉換任務、檢查每筆資料的辨識過程，再統一另存活頁簿。支援 `.xlsx` 與 `.xlsm`。預覽、轉換與統計使用 Python，正式輸出需要 Windows 桌面版 Microsoft Excel。
 
 ## 安裝與啟動
 
-使用 Python 3.13 或相容版本。桌面模式需要可用的 Tkinter 與圖形顯示環境。
+從原始碼執行需要 Python 3.13 或相容版本，以及 Tkinter 圖形顯示環境。Windows 會安裝 pywin32 供 Excel COM 使用。單檔 EXE 內含 Python 與 COM 程式庫，使用端須安裝並啟用 Windows 桌面版 Excel。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -39,12 +39,10 @@ python main.py
 
 ### 資料與格式保護
 
-- 原始 Excel 以唯讀方式掃描，輸出另存新檔。會保留一般儲存格樣式及欄寬。輸出檢查失敗時，既有輸出檔可繼續使用。
-- 一般超連結、傳統註解及格式會隨儲存格移動。另存到其他資料夾時，若原檔含相對路徑超連結，程式會提示將結果存回來源資料夾。
-- 結果欄插在各來源欄右側。注音屬性、列印紙張、方向、邊界及印表機二進位設定原樣保留；列印範圍、一般公式、篩選、表格、條件式格式、資料驗證及繪圖座標會隨欄位更新。
-- 程式先依任務決定插欄位置，再檢查受影響的參照。無關的工作表及封裝元件保持原樣；若其他工作表的公式指向受影響的欄位，會更新該參照。
-- 遇到遺失的關聯、會被插欄穿過的合併範圍、動態參照、無法轉譯的陣列公式或其他進階結構，程式會指出工作表、元件與範圍並停止輸出。
-- `.xlsm` 另存時會保留原始巨集封裝。程式會提醒確認巨集中寫死的欄位位置。含無法保留的相關組件時會阻止輸出。
+- 輸出會啟動獨立的背景 Excel 實例，以唯讀模式開啟來源，停用 VBA、事件與外部活頁簿連結自動更新。Excel 4.0 巨集工作表會在開啟前攔截。
+- Excel 使用原生插欄處理公式、篩選、表格、列印範圍與物件引用。結果欄沿用來源欄格式及欄寬，內容以純文字批次寫入，保留前導零。遇到受保護或 Excel 無法插欄的工作表時會顯示錯誤。
+- 各工作表依來源欄由右至左插入，同一來源欄的結果依任務清單排列。Excel 另存暫存成品並關閉後，程式會核對工作表、結果欄位置、內容與型別，再發布正式檔案。驗證失敗會保留來源與既有輸出。
+- `.xlsm` 使用 Excel 的巨集活頁簿格式保存 VBA。巨集、文字型公式參照或其他以字串記錄的欄位位置，仍應在輸出後確認。
 - 預覽分組只影響呈現；正式轉換會按儲存格位置寫出結果。各任務若有忽略內容，會在正式輸出前一併提示。Excel 原始資料、預覽及轉換暫存留在本次工作階段。
 
 ## 轉換預覽與統計
@@ -70,12 +68,12 @@ python -m unittest discover -v
 python main.py --self-test
 ```
 
-測試涵蓋核心辨識、完整預覽、模板與舊設定、批次輸出及 Tkinter 操作。Linux 需要圖形顯示環境才能執行 Tkinter 測試。可執行 `python generate_test_excel.py` 產生人工驗證用活頁簿。本機產生的 `test_input.xlsx` 已加入 Git 忽略清單。
+測試涵蓋核心辨識、完整預覽、模板與舊設定、COM 模擬輸出及 Tkinter 操作。Windows 桌面安裝 Excel 後，一般測試也會執行原生 COM 輸出、重新開啟成品及背景程序清理檢查。可將 `TSMC_EXCEL_VBA_FIXTURE` 設為含實際 VBA 的測試用 `.xlsm` 路徑，驗證巨集封裝保留。Linux 需要圖形顯示環境才能執行 Tkinter 測試。可執行 `python generate_test_excel.py` 產生人工驗證用活頁簿。本機產生的 `test_input.xlsx` 已加入 Git 忽略清單。
 
 ## Windows 單檔 EXE
 
-在 Windows 桌面雙擊 `build_exe.bat`。腳本會安裝或檢查相依套件、執行自動測試與 Python Self Test，以 `--onefile --windowed` 打包，再執行真正的 EXE Self Test，檢查其結束碼及本次結果檔，並驗證封裝內的 TkDND 可載入及註冊拖放。拖放依賴 `tkinterdnd2`，使用套件隨附的 PyInstaller hook 封裝對應平台資源。只有通過檢查的檔案才會放入：
+在 Windows 桌面雙擊 `build_exe.bat`。腳本會安裝或檢查相依套件、執行自動測試與 Python Self Test，以 `--onefile --windowed` 打包，再執行 EXE Self Test，檢查其結束碼及本次結果檔，確認封裝能啟動 Excel COM，並驗證 TkDND 可載入及註冊拖放。拖放依賴 `tkinterdnd2`，使用套件隨附的 PyInstaller hook 封裝對應平台資源。只有通過檢查的檔案才會放入：
 
-`release\Excel整理分析工具_v1.1.5.exe`
+`release\Excel整理分析工具_v1.2.0.exe`
 
 腳本會顯示階段、輸出路徑及大小。超過 50 MiB 時會警告並提示檢查封裝內容。成功或失敗皆保留視窗與 `build_log.txt`，先前已驗證的正式版會保留。亦可執行 `python build_windows.py --check-only` 跑打包前檢查。

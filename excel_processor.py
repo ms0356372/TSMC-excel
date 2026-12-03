@@ -1,12 +1,8 @@
 """不依賴 GUI 的字串辨識、完整預覽及 Excel 批次輸出。"""
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import tempfile
 from collections import Counter, defaultdict
-from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from zipfile import ZipFile
@@ -16,7 +12,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.utils.cell import coordinate_from_string, column_index_from_string, get_column_letter
 from openpyxl.utils.exceptions import CellCoordinatesException
 
-from excel_output import MAX_COLUMN, MAX_ROW, WorkbookPackage
+from excel_com import MAX_COLUMN, MAX_ROW, publish_excel
 SEPARATORS = ";；,，"
 SEPARATOR_CHARACTERS = SEPARATORS + " \t\r\n"
 IGNORED = "已忽略"
@@ -368,12 +364,9 @@ def has_vba(path):
 
 
 def export_excel(source: Path, destination: Path, jobs, *, verify_source=None):
-    """檢查 OOXML 後寫入結果欄，成功才原子替換目的檔。"""
+    """由 Excel 原生插欄並在完成驗證後發布輸出。"""
     check_extension(source)
     check_extension(destination)
-    if (source.resolve() == destination.resolve()
-            or (destination.exists() and source.samefile(destination))):
-        raise ValueError("輸出檔不可覆蓋原始 Excel")
     if source.suffix.lower() != destination.suffix.lower():
         raise ValueError("輸出副檔名必須與來源相同")
     jobs = list(jobs)
@@ -381,32 +374,7 @@ def export_excel(source: Path, destination: Path, jobs, *, verify_source=None):
         raise ValueError("請先建立並轉換任務")
     if any(scan.count("轉換失敗") for scan, _, _ in jobs):
         raise ValueError("轉換含失敗資料，請先修正")
-    if verify_source:
-        verify_source()
-    temporary = None
-    try:
-        with ZipFile(source) as original:
-            package = WorkbookPackage(original, source, destination)
-            plans = package.plans(jobs)
-            changes = package.rewrite(plans, validate_excel_text)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=destination.suffix,
-                                             delete=False) as stream:
-                temporary = Path(stream.name)
-            with ZipFile(temporary, "w") as output:
-                output.comment = original.comment
-                for entry in original.infolist():
-                    if entry.filename in changes:
-                        output.writestr(copy(entry), changes[entry.filename])
-                    else:
-                        with original.open(entry) as incoming, output.open(copy(entry), "w") as outgoing:
-                            shutil.copyfileobj(incoming, outgoing)
-        if verify_source:
-            verify_source()
-        os.replace(temporary, destination)
-    finally:
-        if temporary:
-            temporary.unlink(missing_ok=True)
+    publish_excel(source, destination, jobs, validate_excel_text, verify_source)
 
 
 def process_excel(source: Path, destination: Path, sheet_name: str, start_cell: str,

@@ -13,6 +13,7 @@ from openpyxl.styles import Font
 from config_manager import DEFAULT_SETTINGS, load_config, save_config, template_payload
 from conversion_tasks import DONE, PENDING, STALE, TaskSession, workbook_digest
 from excel_processor import get_sheet_names, scan_excel, transform_cell
+from test_excel_com_support import simulated_excel
 
 RULES = {"99": "一般", "02": "噪音", "03": "游離輻射"}
 
@@ -132,7 +133,8 @@ class WorkbookWorkflow(unittest.TestCase):
         self.assertEqual((scan.count("正常"), scan.count("含未知字串"), scan.count("無符合規則")), (6, 2, 2))
 
         self.complete_tasks(session, task)
-        session.export(self.destination)
+        with simulated_excel():
+            session.export(self.destination)
         out = load_workbook(self.destination)
         try:
             self.assertEqual(out.active["F7"].value, first.conversion.result)
@@ -185,7 +187,8 @@ class WorkbookWorkflow(unittest.TestCase):
         equal = self.add_task(session, "第一張", "E4", "E 二", rules=[{"source": "99", "target": "=原樣文字"}])
         another = self.add_task(session, "第二張", "B2", "B 轉換", create_header=False)
         self.complete_tasks(session, later, first, equal, another)
-        session.export(self.destination)
+        with simulated_excel():
+            session.export(self.destination)
         out = load_workbook(self.destination)
         try:
             sheet = out["第一張"]
@@ -245,20 +248,6 @@ class WorkbookWorkflow(unittest.TestCase):
             session.export(self.destination)
         self.assertFalse(self.destination.exists())
 
-    def test_structural_dependencies_and_existing_destination(self):
-        book = Workbook()
-        sheet = book.active
-        sheet["A2"] = "99"
-        sheet["B2"] = '=INDIRECT("A2")'
-        book.save(self.source)
-        self.destination.write_bytes(b"prior")
-        session = self.open_session()
-        task = self.add_task(session, "Sheet", "A2", "轉換")
-        self.complete_tasks(session, task)
-        with self.assertRaisesRegex(ValueError, "公式.*B2.*動態參照"):
-            session.export(self.destination)
-        self.assertEqual(self.destination.read_bytes(), b"prior")
-
     def test_original_cannot_be_overwritten_even_via_hardlink(self):
         book = Workbook()
         book.active["A2"] = "99"
@@ -304,7 +293,9 @@ class WorkbookWorkflow(unittest.TestCase):
         session = self.open_session(source)
         task = self.add_task(session, "Sheet", "A2", "轉換")
         self.complete_tasks(session, task)
-        session.export(destination)
+        with simulated_excel() as calls:
+            session.export(destination)
+        self.assertEqual(next(event[2]["FileFormat"] for event in calls if event[0] == "save"), 52)
         with ZipFile(destination) as result:
             self.assertEqual(result.read("xl/vbaProject.bin"), vba)
 
