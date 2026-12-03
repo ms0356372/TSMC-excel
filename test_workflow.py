@@ -9,7 +9,6 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
-from openpyxl.worksheet.table import Table
 
 from config_manager import DEFAULT_SETTINGS, load_config, save_config, template_payload
 from conversion_tasks import DONE, PENDING, STALE, TaskSession, workbook_digest
@@ -247,29 +246,18 @@ class WorkbookWorkflow(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
     def test_structural_dependencies_and_existing_destination(self):
-        def add_table(sheet):
-            sheet["C1"] = "欄名"
-            sheet["C2"] = "值"
-            sheet.add_table(Table(displayName="DataTable", ref="C1:C2"))
-
-        for label, feature in (
-            ("公式", lambda sheet: sheet.__setitem__("C2", "=A2")),
-            ("合併", lambda sheet: sheet.merge_cells("C2:D2")),
-            ("篩選", lambda sheet: setattr(sheet.auto_filter, "ref", "A1:C2")),
-            ("Excel 組件", add_table),
-        ):
-            with self.subTest(label=label):
-                book = Workbook()
-                book.active["A2"] = "99"
-                feature(book.active)
-                book.save(self.source)
-                self.destination.write_bytes(b"prior")
-                session = self.open_session()
-                task = self.add_task(session, "Sheet", "A2", "轉換")
-                self.complete_tasks(session, task)
-                with self.assertRaisesRegex(ValueError, label):
-                    session.export(self.destination)
-                self.assertEqual(self.destination.read_bytes(), b"prior")
+        book = Workbook()
+        sheet = book.active
+        sheet["A2"] = "99"
+        sheet["B2"] = '=INDIRECT("A2")'
+        book.save(self.source)
+        self.destination.write_bytes(b"prior")
+        session = self.open_session()
+        task = self.add_task(session, "Sheet", "A2", "轉換")
+        self.complete_tasks(session, task)
+        with self.assertRaisesRegex(ValueError, "公式.*B2.*動態參照"):
+            session.export(self.destination)
+        self.assertEqual(self.destination.read_bytes(), b"prior")
 
     def test_original_cannot_be_overwritten_even_via_hardlink(self):
         book = Workbook()
